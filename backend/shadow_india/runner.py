@@ -50,7 +50,7 @@ from brokers.breeze_gateway.orders import (
 )
 from costs import cas_class as _cas_class
 from costs.cas_class import ProcedureEntry
-from costs.core import Side
+from costs.core import InputError, Side
 from costs.fills import load_fill_scenarios
 from costs.schedule import load_schedule_set
 from costs.ticks import InstrumentClass, align_limit, committed_tick_table, resolve_nse_cash_tick
@@ -69,6 +69,7 @@ from .admission import (
     E_ATTEMPT_INCONCLUSIVE,
     E_INTENT,
     E_VM_DECISION,
+    INCONCLUSIVE_NO_FILL,
     SIMULATOR_DRAWDOWN_BASIS,
     VM_CODE_KILL_SWITCH,
     AuditEntry,
@@ -82,6 +83,7 @@ from .admission import (
     ShadowPreparation,
     VmDecision,
 )
+from .fills_port import CloseAttempt, CloseFill
 from .evidence import GENESIS, IST, EvidenceStore, RunManifest
 from .portfolio import (
     CORPORATE_ACTION_PAUSE,
@@ -119,7 +121,9 @@ DECISION_REFUSED = "REFUSED"  # the VM audit ``decision`` of an intent the kill 
 NO_FILL_EVIDENCE = "no_post_submission_evidence"
 OUTCOME_INCONCLUSIVE = "INCONCLUSIVE"
 OUTCOME_FILLED = "FILLED"
+OUTCOME_PARTIAL = "PARTIAL"
 DAY_CLOSE = "day_close"
+DAY_EXPIRY = "day_expiry"
 HAND_FLATTEN_PAUSE_REASON = "hand_flatten_requested_by_operator"
 _EXIT_ID = re.compile(r"^exit-(halve|stop|flatten)-\d{8}-[A-Z]{2}[A-Z0-9]{9}[0-9]-t[1-9][0-9]*\Z")
 _BPS = Decimal(10000)
@@ -1204,45 +1208,203 @@ class ShadowRunner:
         return report
 
     def _close_steps(self, session: date, report: CloseReport) -> None:
-        self._recover()
+        self._recover()  # SL-9, then the ledger-to-evidence booking match, before any new booking or expiry
         records = self._evidence.records()
         decided = [str(r["intent_id"]) for r in records if r.get("kind") == E_VM_DECISION]
         attempted = {str(r["intent_id"]) for r in records if r.get("kind") in ("attempt", E_ATTEMPT_INCONCLUSIVE)}
         intents = self._intent_records()
-        reservations = {str(r["intent_id"]): str(r["reservation_created_at"]) for r in records if r.get("kind") == "reservation"}
-        for pid in decided:
-            if pid in attempted or pid not in intents or self._stopped_all():
-                continue
-            record = intents[pid]
-            query = FillQuery(
-                pid, str(record["symbol"]), str(record["side"]), Decimal(str(record["quantity"])),
-                Decimal(str(record["limit_price"])), reservations.get(pid, ""),
-            )
-            fill = self._ports.fills.fill(query)
-            attempt_id = f"att-{pid}"[:128]
-            self._evidence.append("attempt", {"intent_id": pid, "attempt_id": attempt_id, "outcome": fill.outcome, "reason": fill.reason})
-            self._evidence.append(
-                "fill_result", {"intent_id": pid, "attempt_id": attempt_id, "outcome": fill.outcome, "reason": fill.reason}
-            )
-            if fill.outcome == OUTCOME_FILLED and None not in (
-                fill.quantity, fill.price, fill.charges, fill.schedule_sha256, fill.scenario_set_sha256
-            ):
-                self._prep.book_fill(
-                    proposal_id=pid, cumulative_quantity=fill.quantity, price=fill.price, charges=fill.charges,  # type: ignore[arg-type]
-                    schedule_sha256=fill.schedule_sha256, scenario_set_sha256=fill.scenario_set_sha256,  # type: ignore[arg-type]
-                    attempt_id=attempt_id,
-                )
-                if str(record["side"]).upper() == "SELL":
-                    isin = next((i.isin for i in self._by_isin.values() if i.symbol == record["symbol"]), None)
-                    if isin is not None:
-                        self._portfolio.on_booked_sell(isin, int(fill.quantity))  # type: ignore[arg-type]
-                outcome = "booked"
-            else:
-                self._evidence.append("attempt_inconclusive", {"intent_id": pid, "code": fill.reason})
-                outcome = OUTCOME_INCONCLUSIVE
-            report.attempts.append((pid, outcome))
-        report.released = self._prep.release_inconclusive()
+        reservations = {
+            str(r["intent_id"]): str(r["reservation_created_at"]) for r in records if r.get("kind") == "reservation"
+        }
+        pending = [pid for pid in decided if pid not in attempted and pid in intents and not self._stopped_all()]
+        close_attempts = getattr(self._ports.fills, "close_attempts", None)
+        if callable(close_attempts) and pending:
+            self._close_batched(session, report, pending, intents, reservations, close_attempts)
+        else:
+            for pid in pending:
+                if self._stopped_all():
+                    break
+                self._close_one_query(report, pid, intents[pid], reservations.get(pid, ""))
+        self._finish_recorded_attempts(report, intents)
+        report.released = [*report.released, *self._prep.release_inconclusive()]
         self._portfolio.session_end_report(session)
+
+    def _close_one_query(self, report: CloseReport, pid: str, record: Mapping[str, Any], submitted_at: str) -> None:
+        """The default port: one query, and a fill only when the answer is a complete FILLED."""
+
+        query = FillQuery(
+            pid, str(record["symbol"]), str(record["side"]), Decimal(str(record["quantity"])),
+            Decimal(str(record["limit_price"])), submitted_at,
+        )
+        fill = self._ports.fills.fill(query)
+        attempt_id = _attempt_id(pid)
+        self._evidence.append(
+            "attempt", {"intent_id": pid, "attempt_id": attempt_id, "outcome": fill.outcome, "reason": fill.reason}
+        )
+        self._evidence.append(
+            "fill_result",
+            {"intent_id": pid, "attempt_id": attempt_id, "outcome": fill.outcome, "reason": fill.reason},
+        )
+        if fill.outcome == OUTCOME_FILLED and None not in (
+            fill.quantity, fill.price, fill.charges, fill.schedule_sha256, fill.scenario_set_sha256
+        ):
+            self._book_answered(pid, record, attempt_id, fill.quantity, fill.price, fill.charges, fill.schedule_sha256, fill.scenario_set_sha256)  # type: ignore[arg-type]
+            outcome = "booked"
+        else:
+            self._evidence.append("attempt_inconclusive", {"intent_id": pid, "code": fill.reason})
+            outcome = OUTCOME_INCONCLUSIVE
+        report.attempts.append((pid, outcome))
+
+    def _close_batched(
+        self,
+        session: date,
+        report: CloseReport,
+        pending: Sequence[str],
+        intents: Mapping[str, Mapping[str, Any]],
+        reservations: Mapping[str, str],
+        close_attempts: Callable[..., Sequence[CloseFill]],
+    ) -> None:
+        """One ``simulate_intraday`` per symbol-day. Book k=3 only. Release the rest."""
+
+        version = self._evidence.manifest.cas_procedure_version
+        if version is None:
+            raise InputError("close needs the manifest cas procedure version")
+        attempts = [self._close_attempt(session, pid, intents[pid], reservations.get(pid)) for pid in pending]
+        fills = {fill.intent_id: fill for fill in close_attempts(attempts, procedure_version=version)}
+        for pid in pending:
+            if self._stopped_all():
+                break
+            fill = fills.get(pid)
+            if fill is None:
+                raise InputError(f"fills port returned nothing for {pid}")
+            self._apply_close_fill(report, pid, intents[pid], fill)
+
+    def _close_attempt(
+        self, session: date, pid: str, record: Mapping[str, Any], submitted_at: str | None
+    ) -> CloseAttempt:
+        if not submitted_at:
+            raise InputError(f"intent {pid} has no reservation time")
+        instrument = next((item for item in self._by_isin.values() if item.symbol == record["symbol"]), None)
+        if instrument is None:
+            raise InputError(f"intent {pid} has no instrument for {record['symbol']}")
+        quantity = Decimal(str(record["quantity"]))
+        if quantity != quantity.to_integral_value() or quantity < 1:
+            raise InputError(f"intent {pid} quantity is not a whole share count")
+        series = str(record.get("quote_series") or record.get("series") or "EQ")
+        return CloseAttempt(
+            intent_id=pid,
+            symbol=str(record["symbol"]),
+            nse_symbol=record.get("nse_symbol") if isinstance(record.get("nse_symbol"), str) else None,
+            side=str(record["side"]),
+            quantity=int(quantity),
+            limit_price=Decimal(str(record["limit_price"])),
+            submitted_at=_reservation_time(submitted_at),
+            isin=instrument.isin,
+            series=series,
+            stock_code=instrument.stock_code,
+            session_date=session,
+        )
+
+    def _apply_close_fill(self, report: CloseReport, pid: str, record: Mapping[str, Any], fill: CloseFill) -> None:
+        attempt_id = _attempt_id(pid)
+        self._evidence.append(
+            "attempt", {"intent_id": pid, "attempt_id": attempt_id, "outcome": fill.outcome, "reason": fill.reason}
+        )
+        self._evidence.append("fill_result", _fill_result_payload(pid, attempt_id, fill))
+        if fill.book:
+            if None in (fill.quantity, fill.price, fill.charges):
+                raise InputError(f"intent {pid} is marked bookable without a k=3 fill")
+            self._book_answered(
+                pid, record, attempt_id, fill.quantity, fill.price, fill.charges,  # type: ignore[arg-type]
+                fill.schedule_sha256, fill.scenario_set_sha256,
+            )
+            outcome = "booked"
+        else:
+            outcome = OUTCOME_INCONCLUSIVE if fill.outcome == OUTCOME_INCONCLUSIVE else fill.outcome
+        if fill.release_reason == INCONCLUSIVE_NO_FILL:
+            self._evidence.append("attempt_inconclusive", {"intent_id": pid, "code": fill.reason})
+            if outcome != OUTCOME_INCONCLUSIVE:
+                outcome = OUTCOME_INCONCLUSIVE
+        elif fill.release_reason == DAY_EXPIRY:
+            self._expire_remainder(pid, record, fill.quantity)
+        report.attempts.append((pid, outcome))
+
+    def _book_answered(
+        self,
+        pid: str,
+        record: Mapping[str, Any],
+        attempt_id: str,
+        quantity: Decimal,
+        price: Decimal,
+        charges: Decimal,
+        schedule_sha256: str,
+        scenario_set_sha256: str,
+    ) -> None:
+        """SL-8: ``booking_intent``, the ledger commit, then ``booking_done``. A crash between them is recovered."""
+
+        self._prep.book_fill(
+            proposal_id=pid,
+            cumulative_quantity=quantity,
+            price=price,
+            charges=charges,
+            schedule_sha256=schedule_sha256,
+            scenario_set_sha256=scenario_set_sha256,
+            attempt_id=attempt_id,
+        )
+        if str(record["side"]).upper() == "SELL":
+            isin = next((item.isin for item in self._by_isin.values() if item.symbol == record["symbol"]), None)
+            if isin is not None:
+                self._portfolio.on_booked_sell(isin, int(quantity))
+
+    def _expire_remainder(self, pid: str, record: Mapping[str, Any], filled: Decimal | None) -> None:
+        ordered = Decimal(str(record["quantity"]))
+        released = ordered - (filled or Decimal(0))
+        if released <= 0:
+            return
+        already = any(
+            r.get("kind") == "expiry" and str(r.get("intent_id")) == pid for r in self._evidence.records()
+        )
+        if not already:
+            self._evidence.append(
+                "expiry", {"intent_id": pid, "reason": DAY_EXPIRY, "released_quantity": format(released, "f")}
+            )
+        order = self._ledger.get_order(pid)
+        if order is not None and order.state in _OPEN_STATES:
+            self._ledger.expire_simulated_order(pid, f"day-expiry:{pid}", DAY_EXPIRY)
+
+    def _finish_recorded_attempts(self, report: CloseReport, intents: Mapping[str, Mapping[str, Any]]) -> None:
+        """A restart after a recorded attempt still owes the booking's remainder, and never invents a booking.
+
+        A ledger booking whose ``booking_intent`` is missing aborts inside ``recover_bookings``, which ran first.
+        An attempt with no ``booking_intent`` stays unbooked. An open remainder is released.
+        """
+
+        records = self._evidence.records()
+        booked = {str(r["intent_id"]) for r in records if r.get("kind") == "booking_intent"}
+        inconclusive = {str(r["intent_id"]) for r in records if r.get("kind") == E_ATTEMPT_INCONCLUSIVE}
+        expired = {str(r["intent_id"]) for r in records if r.get("kind") == "expiry"}
+        fresh = {pid for pid, _outcome in report.attempts}
+        for record in records:
+            if record.get("kind") != "fill_result":
+                continue
+            pid = str(record["intent_id"])
+            if pid in fresh or pid not in intents:
+                continue
+            order = self._ledger.get_order(pid)
+            if order is None or order.state not in _OPEN_STATES:
+                continue
+            if pid in inconclusive or pid in expired:
+                continue
+            if pid not in booked:
+                self._evidence.append(
+                    "attempt_inconclusive",
+                    {"intent_id": pid, "code": str(record.get("reason") or INCONCLUSIVE_NO_FILL)},
+                )
+                report.attempts.append((pid, OUTCOME_INCONCLUSIVE))
+                continue
+            filled = Decimal(str(record["filled_quantity"])) if record.get("filled_quantity") is not None else None
+            self._expire_remainder(pid, intents[pid], filled)
+            report.released.append(pid)
 
     # -- resume and status ---------------------------------------------------------------------------------------
 
@@ -1271,6 +1433,70 @@ class ShadowRunner:
             "records": seq,
             "head": head,
         }
+
+
+def _attempt_id(pid: str) -> str:
+    return f"att-{pid}"[:128]
+
+
+def _reservation_time(raw: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise InputError("reservation time is not a timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise InputError("reservation time must be timezone-aware")
+    return parsed
+
+
+def _fill_result_payload(pid: str, attempt_id: str, fill: CloseFill) -> dict[str, Any]:
+    """Evidence body for one close. Absent provenance is omitted so older records stay valid."""
+
+    body: dict[str, Any] = {
+        "intent_id": pid,
+        "attempt_id": attempt_id,
+        "outcome": fill.outcome,
+        "reason": fill.reason,
+        "schedule_sha256": fill.schedule_sha256,
+        "scenario_set_sha256": fill.scenario_set_sha256,
+    }
+    if fill.book and None not in (fill.quantity, fill.price, fill.charges):
+        body["filled_quantity"] = format(fill.quantity, "f")  # type: ignore[arg-type]
+        body["price"] = format(fill.price, "f")  # type: ignore[arg-type]
+        body["charges"] = format(fill.charges, "f")  # type: ignore[arg-type]
+    if fill.result_hash:
+        body["result_hash"] = fill.result_hash
+    if fill.evidence_fetch_rule:
+        body["evidence_fetch_rule"] = fill.evidence_fetch_rule
+    for view in fill.scenarios:
+        prefix = f"k{view.k_ticks}"
+        if view.k_ticks not in (1, 2, 3):
+            continue
+        body[f"{prefix}_outcome"] = view.outcome
+        body[f"{prefix}_reason"] = view.reason
+        body[f"{prefix}_filled_quantity"] = str(view.filled_quantity)
+    _put(body, "cas_class", fill.cas_class)
+    _put(body, "cas_sub_reason", fill.cas_sub_reason)
+    _put(body, "cas_detail", fill.cas_detail)
+    _put(body, "snapshot_date", fill.snapshot_date)
+    _put(body, "snapshot_sha256", fill.snapshot_sha256)
+    _put(body, "index_sha256", fill.index_sha256)
+    if fill.procedure_version is not None:
+        body["procedure_version"] = fill.procedure_version
+    _put(body, "spec_sha256", fill.spec_sha256)
+    _put(body, "impl_sha256", fill.impl_sha256)
+    _put(body, "u24_status", fill.u24_status)
+    _put(body, "icici_snapshot_date", fill.icici_snapshot_date)
+    _put(body, "icici_snapshot_sha256", fill.icici_snapshot_sha256)
+    _put(body, "icici_row_sha256", fill.icici_row_sha256)
+    if fill.volume_ratio is not None:
+        body["volume_ratio"] = format(fill.volume_ratio, "f")
+    return body
+
+
+def _put(body: dict[str, Any], key: str, value: str | None) -> None:
+    if isinstance(value, str) and value:
+        body[key] = value
 
 
 def _hand_batch_id(session: date, isin: str, quantity: int) -> str:
