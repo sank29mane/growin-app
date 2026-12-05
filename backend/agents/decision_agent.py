@@ -187,6 +187,8 @@ class DecisionAgent:
         # Bound to the registry's decision role by _initialize_llm.
         self._resolved = None
         self._initialized = False
+        # Shared across instances, same pattern as PortfolioAgent / ForecastingAgent.
+        self.circuit_breaker = decision_circuit_breaker
 
     @property
     def model_name(self) -> Optional[str]:
@@ -718,7 +720,7 @@ class DecisionAgent:
                                     15.0
                                 )
 
-                            result = await decision_circuit_breaker.call(execute_mcp_tool)
+                            result = await self.circuit_breaker.call(execute_mcp_tool)
 
                             result_text = result.content[0].text if hasattr(result, 'content') else str(result)
                             return f"[TOOL_RESULT:{tool_name}] {result_text}"
