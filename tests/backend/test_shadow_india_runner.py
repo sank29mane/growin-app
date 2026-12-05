@@ -449,7 +449,7 @@ def build_world(
     else:
         evidence = open_run(
             root, run_id=RUN, inputs=inputs, orders=vm.orders, build=build or BUILD,
-            mint_limits_sha256=mint_limits or MINT_LIMITS, run_class=run_class, clock=clock,
+            mint_limits_sha256=mint_limits or MINT_LIMITS, cas_procedure_version=1, run_class=run_class, clock=clock,
         )
     ledger = open_simulation_ledger(sim, RUN, SEED)
     guard = make_guard(ledger, private, now=clock)
@@ -639,9 +639,15 @@ def test_vm_codes_is_pure():
 
 
 def test_open_run_pins_the_ten_inputs_the_holdout_flag_and_the_cadence_and_audit_anchors(world):
+    from pilot_data import cas_snapshots
+
+    spec, impl = cas_snapshots.running_identity()
     manifest = world.evidence.manifest
     assert manifest.holdout_dated_inputs is True
-    assert set(manifest.hashes) == set(PIN_NAMES) and len(PIN_NAMES) == 10 and "seed_sha256" in manifest.hashes
+    assert manifest.cas_procedure_version == 1
+    assert set(manifest.hashes) == set(PIN_NAMES) | {"cas_procedure_spec", "cas_procedure_impl"}
+    assert len(PIN_NAMES) == 10 and "seed_sha256" in manifest.hashes
+    assert (manifest.hashes["cas_procedure_spec"], manifest.hashes["cas_procedure_impl"]) == (spec, impl)
     (start,) = world.records("run_start")
     assert start["run_start_session"] == S.isoformat() and start["window_start"] == WINDOW_START.isoformat()
     assert (start["audit_base_seq"], start["audit_base_sha256"]) == (0, "0" * 64)
@@ -663,7 +669,7 @@ def test_open_run_refuses_unless_both_index_lists_were_fetched_by_the_window_sta
     with pytest.raises(OpenRunRefused) as caught:
         open_run(
             tmp_path / "ev", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD, mint_limits_sha256=MINT_LIMITS,
-            clock=Clock(),
+            cas_procedure_version=1, clock=Clock(),
         )
     assert caught.value.code == "index_list_snapshot_not_seeded"
     assert ("nifty500", WINDOW_START) in seen and ("smallcap250", WINDOW_START) in seen
@@ -681,7 +687,7 @@ def test_open_run_records_the_audit_head_the_run_starts_from(tmp_path, vm, metad
     inputs = first.inputs
     second = open_run(
         tmp_path / "ev2", run_id="run65", inputs=inputs, orders=vm.orders, build=BUILD, mint_limits_sha256=MINT_LIMITS,
-        clock=Clock(),
+        cas_procedure_version=1, clock=Clock(),
     )
     start = [r for r in second.records() if r["kind"] == "run_start"][0]
     assert (start["audit_base_seq"], start["audit_base_sha256"]) == (head.seq, head.entry_sha256)
@@ -2384,7 +2390,12 @@ def test_the_cli_default_source_reads_the_private_dir_and_refuses_a_canary(world
 def test_the_cli_commands_that_need_a_runtime_refuse_without_a_private_dir_and_touch_nothing(world):
     """No factory and no ``--private-dir``: the production runtime refuses at its first read (64-09 Task B)."""
     before = world.evidence.records()
-    for command, extra in (("decide", ()), ("close", ()), ("hand-flatten", ("--reason", "x")), ("open-run", ())):
+    for command, extra in (
+        ("decide", ()),
+        ("close", ()),
+        ("hand-flatten", ("--reason", "x")),
+        ("open-run", ("--cas-procedure-version", "1")),
+    ):
         code, refused = run_cli(cli_args(world, command, *extra))
         assert (code, refused) == (1, {"refused": "runtime_config_refused:PRIVATE_DIR_MISSING"}), command
     assert world.evidence.records() == before and world.order_posts() == []
@@ -2592,7 +2603,7 @@ def test_the_writer_recomputes_the_digest_and_refuses_one_that_does_not_match(tm
                 tolerances=None, window_start=WINDOW_START, run_start_session=S, dataset_sha256=sha("d"),
                 tick_sha256=sha("t"), cost_sha256=sha("c"), scenario_sha256=sha("s"),
             ),
-            orders=vm.orders, build=lying, mint_limits_sha256=MINT_LIMITS, clock=Clock(),
+            orders=vm.orders, build=lying, mint_limits_sha256=MINT_LIMITS, cas_procedure_version=1, clock=Clock(),
         )
     assert not (tmp_path / "ev2").exists()
 
@@ -2782,3 +2793,305 @@ def test_close_writes_the_pause_an_interrupted_replay_still_owes_and_books_nothi
     assert [r["kind"] for r in written] == ["replay_defect", "pause", "session_close"]
     assert {r["finding_seq"] for r in written[:2]} == {finding["seq"]}
     assert world.records("attempt") == [] and world.records("fill_result") == []
+
+
+# --- D-34 CAS run manifest identity admission and validation (64-04 Task 1) ------------------------------------------
+
+
+def _cas_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from cas_testkit import ProcedureLogFile
+    from costs import cas_class
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    log = ProcedureLogFile(tmp_path / "nse_cas_procedure.json")
+    monkeypatch.setattr(cas_class, "PROCEDURE_PATH", log.path)
+    return log
+
+
+def test_open_run_requires_cas_procedure_version_and_pins_spec_and_impl_hashes(tmp_path, vm, monkeypatch):
+    from pilot_data import cas_snapshots
+
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    inputs = WorldInputs(
+        store=SimpleNamespace(), strategy=SimpleNamespace(
+            params=params62(), params_sha256=HASHES["params_sha256"], params_version="v1",
+            limits=limits62(per_position_cap="17500"), limits_sha256=VECTORS["limits_sha256"],
+        ),
+        targets=None, universe_policy=None, calendar=SimpleNamespace(), tolerances=None,
+        window_start=WINDOW_START, run_start_session=S, dataset_sha256=HASHES["dataset_sha256"],
+        tick_sha256=sha("t"), cost_sha256=sha("c"), scenario_sha256=sha("s"),
+    )
+    with pytest.raises(TypeError):
+        open_run(
+            tmp_path / "missing", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD, mint_limits_sha256=MINT_LIMITS,
+            clock=Clock(),
+        )
+    assert not (tmp_path / "missing").exists()
+
+    spec, impl = cas_snapshots.running_identity()
+    store = open_run(
+        tmp_path / "ev", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD, mint_limits_sha256=MINT_LIMITS,
+        cas_procedure_version=1, clock=Clock(),
+    )
+    assert store.manifest.cas_procedure_version == 1
+    assert store.manifest.hashes["cas_procedure_spec"] == spec
+    assert store.manifest.hashes["cas_procedure_impl"] == impl
+    raw_manifest = json.loads((store.run_dir / "manifest.json").read_text())
+    assert raw_manifest["cas_procedure_version"] == 1
+    assert raw_manifest["hashes"]["cas_procedure_spec"] == spec
+    assert raw_manifest["hashes"]["cas_procedure_impl"] == impl
+
+
+def test_open_run_refuses_invalid_unapproved_revoked_or_mismatched_cas_procedure(tmp_path, vm, monkeypatch):
+    from pilot_data import cas_snapshots
+
+    log = _cas_log(tmp_path, monkeypatch)
+    log.approve(1)
+    inputs = WorldInputs(
+        store=SimpleNamespace(), strategy=None, targets=None, universe_policy=None, calendar=None, tolerances=None,
+        window_start=WINDOW_START, run_start_session=S, dataset_sha256=HASHES["dataset_sha256"],
+        tick_sha256=sha("t"), cost_sha256=sha("c"), scenario_sha256=sha("s"),
+    )
+    calls_before = len(vm.http.calls)
+
+    for bad in (None, True, False, 0, -1, "1"):
+        with pytest.raises(OpenRunRefused) as caught:
+            open_run(
+                tmp_path / "ev-bad", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD,
+                mint_limits_sha256=MINT_LIMITS, cas_procedure_version=bad, clock=Clock(),  # type: ignore[arg-type]
+            )
+        assert caught.value.code == "cas_procedure_version_invalid"
+        assert not (tmp_path / "ev-bad").exists()
+
+    with pytest.raises(OpenRunRefused) as unapproved:
+        open_run(
+            tmp_path / "ev-unapproved", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD,
+            mint_limits_sha256=MINT_LIMITS, cas_procedure_version=2, clock=Clock(),
+        )
+    assert unapproved.value.code == "cas_procedure_unapproved" and not (tmp_path / "ev-unapproved").exists()
+
+    # Revoke v1 and approve v2 matching running code: requesting v1 must refuse, never fall back to v2.
+    log.revoke(1)
+    log.approve(2)
+    with pytest.raises(OpenRunRefused) as revoked:
+        open_run(
+            tmp_path / "ev-revoked", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD,
+            mint_limits_sha256=MINT_LIMITS, cas_procedure_version=1, clock=Clock(),
+        )
+    assert revoked.value.code == "cas_procedure_revoked" and not (tmp_path / "ev-revoked").exists()
+
+    # Mismatched spec or impl on v3 while v4 matches running code: requesting v3 must refuse, never fall back.
+    spec, impl = cas_snapshots.running_identity()
+    log.approve(3, spec="f" * 64, impl=impl)
+    log.approve(4)
+    with pytest.raises(OpenRunRefused) as spec_diff:
+        open_run(
+            tmp_path / "ev-spec", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD,
+            mint_limits_sha256=MINT_LIMITS, cas_procedure_version=3, clock=Clock(),
+        )
+    assert spec_diff.value.code == "cas_procedure_identity_differs" and not (tmp_path / "ev-spec").exists()
+
+    log.approve(5, spec=spec, impl="e" * 64)
+    with pytest.raises(OpenRunRefused) as impl_diff:
+        open_run(
+            tmp_path / "ev-impl", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD,
+            mint_limits_sha256=MINT_LIMITS, cas_procedure_version=5, clock=Clock(),
+        )
+    assert impl_diff.value.code == "cas_procedure_identity_differs" and not (tmp_path / "ev-impl").exists()
+
+    log.path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(OpenRunRefused) as invalid_log:
+        open_run(
+            tmp_path / "ev-corrupt-log", run_id=RUN, inputs=inputs, orders=vm.orders, build=BUILD,
+            mint_limits_sha256=MINT_LIMITS, cas_procedure_version=4, clock=Clock(),
+        )
+    assert invalid_log.value.code == "cas_procedure_file_invalid" and not (tmp_path / "ev-corrupt-log").exists()
+    assert len(vm.http.calls) == calls_before
+
+
+def _runner_over_store(
+    tmp_path: Path, vm: Vm, *, hashes: Mapping[str, str], cas_procedure_version: int | None
+) -> tuple[EvidenceStore, ShadowRunner, Any, Health, Script]:
+    clock = Clock()
+    script = Script()
+    script.result = evaluated("AAA")
+    reference = Reference()
+    pins = Pins()
+    health = Health()
+    quotes = Quotes(clock)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    private = india_private_dir(tmp_path, capital_cap="50000", per_position_cap="17500")
+    evidence = EvidenceStore.create(
+        tmp_path / "ev", run_id=RUN, run_class="plumbing", session_id=session_id_for(S),
+        hashes=hashes, holdout_dated_inputs=True, cas_procedure_version=cas_procedure_version, clock=clock,
+    )
+    evidence.append(
+        "run_start",
+        {"run_start_session": S.isoformat(), "audit_base_seq": 0, "audit_base_sha256": "0" * 64,
+         "window_start": WINDOW_START.isoformat()},
+    )
+    write_vm_build(evidence, BUILD, MINT_LIMITS)
+    ledger = open_simulation_ledger(tmp_path / "sim", RUN, SEED)
+    guard = make_guard(ledger, private, now=clock)
+    strategy = SimpleNamespace(
+        params=params62(), params_sha256=HASHES["params_sha256"], params_version="v1",
+        limits=limits62(per_position_cap="17500"), limits_sha256=VECTORS["limits_sha256"],
+    )
+    inputs = WorldInputs(
+        store=SimpleNamespace(), strategy=strategy, targets=None, universe_policy=None,
+        calendar=SimpleNamespace(), tolerances=None, window_start=WINDOW_START, run_start_session=S,
+        dataset_sha256=HASHES["dataset_sha256"], tick_sha256=pins.values["tick"], cost_sha256=pins.values["cost"],
+        scenario_sha256=pins.values["scenario"],
+    )
+    runner = assemble(
+        evidence=evidence, ledger=ledger, india_guard=guard, latch=guard.store, instruments=instrument_list(*SYMBOLS),
+        orders=vm.orders, identity=VmIdentity(VECTORS["limits_sha256"], HASHES["params_sha256"], PRIMARY["key_id"]),
+        base_inputs=inputs, pins=pins, ports=RunnerPorts(quotes=quotes, reference=reference),
+        health=health, clock=clock, build=BUILD, mint_limits_sha256=MINT_LIMITS,
+    )
+    return evidence, runner, ledger, health, script
+
+
+def test_decide_and_close_refuse_missing_cas_procedure_pin_before_side_effects(tmp_path, vm, monkeypatch):
+    from pilot_data import cas_snapshots
+
+    spec, impl = cas_snapshots.running_identity()
+    monkeypatch.setattr(runner_module, "evaluate_session", Script())
+    # Case 1: historical manifest lacking cas_procedure_version altogether.
+    ev_hist, runner_hist, ledger_hist, health_hist, _ = _runner_over_store(
+        tmp_path / "hist", vm, hashes=HASHES, cas_procedure_version=None,
+    )
+    health_calls: list[int] = []
+    orig_health = health_hist.health
+    health_hist.health = lambda: (health_calls.append(1) or orig_health())  # type: ignore[assignment]
+    try:
+        before = list(ev_hist.records())
+        calls_before = len(vm.http.calls)
+        with pytest.raises(DecideRefused) as d_err:
+            runner_hist.decide(S)
+        assert d_err.value.code == "cas_procedure_version_missing"
+        with pytest.raises(DecideRefused) as c_err:
+            runner_hist.close(S)
+        assert c_err.value.code == "cas_procedure_version_missing"
+        assert ev_hist.records() == before and len(vm.http.calls) == calls_before and health_calls == []
+    finally:
+        ledger_hist.close()
+
+    # Case 2: manifest with cas_procedure_version=1 but missing cas_procedure_spec or cas_procedure_impl in hashes.
+    for dropped in ("cas_procedure_spec", "cas_procedure_impl"):
+        partial = {**HASHES, "cas_procedure_spec": spec, "cas_procedure_impl": impl}
+        partial.pop(dropped)
+        ev_p, runner_p, ledger_p, _, _ = _runner_over_store(
+            tmp_path / f"drop-{dropped}", vm, hashes=partial, cas_procedure_version=1,
+        )
+        try:
+            before = list(ev_p.records())
+            with pytest.raises(DecideRefused) as d_err:
+                runner_p.decide(S)
+            assert d_err.value.code == "cas_procedure_version_missing"
+            with pytest.raises(DecideRefused) as c_err:
+                runner_p.close(S)
+            assert c_err.value.code == "cas_procedure_version_missing"
+            assert ev_p.records() == before
+        finally:
+            ledger_p.close()
+
+
+def test_decide_and_close_refuse_revoked_or_changed_cas_procedure_before_side_effects(tmp_path, vm, monkeypatch):
+    from pilot_data import cas_snapshots
+
+    log = _cas_log(tmp_path, monkeypatch)
+    log.approve(1)
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+
+    # Open run under v1, then revoke v1 and approve v2 matching running code: decide & close must refuse, never fall back.
+    (tmp_path / "rev").mkdir(parents=True, exist_ok=True)
+    w1 = build_world(tmp_path / "rev", vm, script=script)
+    script.result = evaluated("AAA")
+    try:
+        log.revoke(1)
+        log.approve(2)
+        before = list(w1.evidence.records())
+        calls_before = len(vm.http.calls)
+        with pytest.raises(DecideRefused) as d_err:
+            w1.decide(S)
+        assert d_err.value.code == "cas_procedure_version_changed"
+        with pytest.raises(DecideRefused) as c_err:
+            w1.runner.close(S)
+        assert c_err.value.code == "cas_procedure_version_changed"
+        assert w1.evidence.records() == before and len(vm.http.calls) == calls_before
+    finally:
+        w1.ledger.close()
+
+    # Fresh log with unrevoked v1: open run under v1, then change running_identity and approve v2 -> refuse!
+    log2 = _cas_log(tmp_path / "chg_log", monkeypatch)
+    log2.approve(1)
+    (tmp_path / "chg").mkdir(parents=True, exist_ok=True)
+    w2 = build_world(tmp_path / "chg", vm, script=script)
+    try:
+        new_spec, new_impl = "c" * 64, "d" * 64
+        monkeypatch.setattr(cas_snapshots, "running_identity", lambda: (new_spec, new_impl))
+        log2.approve(2, spec=new_spec, impl=new_impl)
+        before = list(w2.evidence.records())
+        with pytest.raises(DecideRefused) as d_err:
+            w2.decide(S)
+        assert d_err.value.code == "cas_procedure_version_changed"
+        with pytest.raises(DecideRefused) as c_err:
+            w2.runner.close(S)
+        assert c_err.value.code == "cas_procedure_version_changed"
+        assert w2.evidence.records() == before
+    finally:
+        w2.ledger.close()
+
+    # Corrupt procedure log also refuses without side effects.
+    log3 = _cas_log(tmp_path / "bad_log", monkeypatch)
+    log3.approve(1)
+    (tmp_path / "bad").mkdir(parents=True, exist_ok=True)
+    w3 = build_world(tmp_path / "bad", vm, script=script)
+    try:
+        log3.path.write_text("{broken", encoding="utf-8")
+        before = list(w3.evidence.records())
+        with pytest.raises(DecideRefused) as d_err:
+            w3.decide(S)
+        assert d_err.value.code == "cas_procedure_version_changed"
+        with pytest.raises(DecideRefused) as c_err:
+            w3.runner.close(S)
+        assert c_err.value.code == "cas_procedure_version_changed"
+        assert w3.evidence.records() == before
+    finally:
+        w3.ledger.close()
+
+    # Manifest pinning bogus cas_procedure_spec/impl (even with recomputed manifest_sha256) refuses.
+    log4 = _cas_log(tmp_path / "tamper_log", monkeypatch)
+    log4.approve(1)
+    spec_ok, impl_ok = cas_snapshots.running_identity()
+    ev_t, runner_t, ledger_t, _, _ = _runner_over_store(
+        tmp_path / "tamper", vm, hashes={**HASHES, "cas_procedure_spec": "f" * 64, "cas_procedure_impl": impl_ok},
+        cas_procedure_version=1,
+    )
+    try:
+        before = list(ev_t.records())
+        with pytest.raises(DecideRefused) as d_err:
+            runner_t.decide(S)
+        assert d_err.value.code == "cas_procedure_version_changed"
+        with pytest.raises(DecideRefused) as c_err:
+            runner_t.close(S)
+        assert c_err.value.code == "cas_procedure_version_changed"
+        assert ev_t.records() == before
+    finally:
+        ledger_t.close()
+
+    # Approve v2 with different hashes while v1 remains unrevoked and running_identity still matches v1: v1 still runs.
+    log5 = _cas_log(tmp_path / "keep_v1", monkeypatch)
+    log5.approve(1, spec=spec_ok, impl=impl_ok)
+    (tmp_path / "ok").mkdir(parents=True, exist_ok=True)
+    w5 = build_world(tmp_path / "ok", vm, script=script)
+    try:
+        log5.approve(2, spec="1" * 64, impl="2" * 64)
+        assert w5.decide(S).status == "done"
+        assert w5.runner.close(S).outcome == "ok"
+    finally:
+        w5.ledger.close()

@@ -117,6 +117,11 @@ def _parser() -> argparse.ArgumentParser:
                 help="private/ directory holding the india/ config files. Every command refuses without it "
                      "(forbidden_literals_not_registered)",
             )
+        if name == "open-run":
+            command.add_argument(
+                "--cas-procedure-version", required=True, type=int,
+                help="approved CAS snapshot procedure version to pin in the run manifest",
+            )
         if name == "release-halt":
             command.add_argument("--actor", required=True, help="who releases it: [a-z][a-z0-9_.-]{0,31}")
             command.add_argument(

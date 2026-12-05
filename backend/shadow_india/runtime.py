@@ -63,6 +63,7 @@ from risk_india import rules
 from risk_india.rules import RiskConfigError
 from risk_india.state import StateUnreadable, limits_from_config, read_state, state_path_for
 
+from . import policy
 from .admission import (
     MIN_QUOTE_SAMPLES,
     QuoteSample,
@@ -70,11 +71,13 @@ from .admission import (
     simulation_init,
     simulation_ledger_path,
 )
-from .evidence import EvidenceStore, read_records
+from .evidence import EvidenceStore, read_manifest, read_records
 from .portfolio import Instrument, PortfolioError, ShadowPortfolio
 from .runner import (
+    DecideRefused,
     LiveTablePins,
     NoPostSubmissionEvidence,
+    OpenRunRefused,
     RunnerPorts,
     ShadowRunner,
     VmBuildRefused,
@@ -82,6 +85,8 @@ from .runner import (
     assemble,
     checked_build,
     open_run,
+    require_manifest_cas_procedure,
+    require_open_run_cas_procedure,
     session_id_for,
 )
 from .signals import SignalInputs, StrategyConfig, SignalsError, load_strategy_config
@@ -167,6 +172,7 @@ class Preflight:
     latch_path: Path
     seed: Decimal
     session_store_root: Path
+    cas_procedure_version: Optional[int] = None
     gateway_loader: Optional[Callable[[], Any]] = field(default=None, repr=False)
 
     def __repr__(self) -> str:
@@ -303,12 +309,23 @@ def preflight(
     sim_root = Path(runtime.simulation_root)
     ledger_path = simulation_ledger_path(sim_root, args.run_id)
     seed = Decimal(strategy.limits.capital_cap)
+    cas_procedure_version: Optional[int] = None
     if args.command == "open-run":  # 11
         if (root / args.run_id).exists():
             raise _refuse("run_exists")
+        cas_procedure_version = getattr(args, "cas_procedure_version", None)
+        try:
+            require_open_run_cas_procedure(cas_procedure_version)
+        except OpenRunRefused as error:
+            raise _refuse(error.code) from None
         run_start_session = args.session
     else:
         run_start_session, _ = _run_start(root, args.run_id, runtime.window_start)
+        if args.command in ("decide", "close") and not policy.state_from_records(read_records(root, args.run_id)).aborted:
+            try:
+                require_manifest_cas_procedure(read_manifest(root, args.run_id))
+            except DecideRefused as error:
+                raise _refuse(error.code) from None
     if args.command == "open-run":  # 12
         if ledger_path.exists():
             raise _refuse("simulation_ledger_exists")
@@ -327,7 +344,7 @@ def preflight(
         dataset_sha256=manifest.dataset_sha256, report=report, instruments=instruments, members=members,
         window_start=runtime.window_start, run_start_session=run_start_session, sim_root=sim_root,
         ledger_path=ledger_path, latch_path=state_path_for(ledger_path), seed=seed,
-        session_store_root=session_root, gateway_loader=gateway_loader,
+        session_store_root=session_root, cas_procedure_version=cas_procedure_version, gateway_loader=gateway_loader,
     )
 
 
@@ -581,6 +598,7 @@ class OpenRunRuntime:
             evidence = open_run(
                 pre.root, run_id=pre.run_id, inputs=inputs, orders=self._orders, clock=self._clock,
                 forbidden=pre.literals, build=self._build, mint_limits_sha256=mint_limits_sha256,
+                cas_procedure_version=pre.cas_procedure_version,  # type: ignore[arg-type]
             )
             ledger = open_simulation_ledger(pre.sim_root, pre.run_id, pre.seed)
             ledger.close()
