@@ -1,4 +1,17 @@
 {
   "schema": "growin.costs.cas_procedure/1",
-  "entries": []
+  "entries": [
+    {
+      "procedure_version": 1,
+      "spec_sha256": "b77ae6e13fb7b27e976522b063796a6fd857cf0fa89f7dedae9ab956e79c1c69",
+      "impl_sha256": "97786fa7a51c7b47047222b70f50c65aebf5b6feffc5f9add6dc217f155c2751",
+      "u24_status": "unverified",
+      "u24_evidence_ref": null,
+      "operator_approval": {
+        "line": "I approve CAS procedure version 1 as printed on main 9c4380a0. U-24 stays unverified.",
+        "date": "2026-12-05"
+      },
+      "prev_sha256": null
+    }
+  ]
 }

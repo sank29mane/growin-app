@@ -637,6 +637,15 @@ def test_cas_committed_procedure_log_loads_and_chains() -> None:
     for raw in log.raw_entries:
         assert raw["prev_sha256"] == previous
         previous = entry_sha256(raw)
+    # 64 hex characters still parse. A live approval whose hashes are not this code
+    # would load here and then refuse every import.
+    live = [entry for entry in log.approvals if entry.procedure_version not in log.revoked]
+    if live:
+        spec, impl = cs.running_identity()
+        assert any((entry.spec_sha256, entry.impl_sha256) == (spec, impl) for entry in live)
+    first = next((entry for entry in live if entry.procedure_version == 1), None)
+    if first is not None:
+        assert first.u24_status == "unverified" and first.u24_evidence_ref is None
 
 
 def test_cas_procedure_unapproved_resolution_unknown(world: ck.World) -> None:
