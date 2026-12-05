@@ -67,6 +67,7 @@ from gateway_vm.orders import (  # noqa: E402
     ORDER_ROUTES,
     ORDERS_PATH_PREFIX,
 )
+from gateway_vm.orders import reads as reads_mod  # noqa: E402
 from gateway_vm.orders.alerts import FileAlertPort  # noqa: E402
 from gateway_vm.orders.risk import StopExitAlert  # noqa: E402
 from gateway_vm.orders.routes import AUDIT_PAGE, OrderSettings, build_order_service  # noqa: E402
@@ -266,12 +267,13 @@ class OrderStack(Stack):
         limits: bool | int = True,
         key: bool | int = True,
         state_dir: bool = True,
-        holidays: frozenset[date] | None = frozenset(),
+        holidays: frozenset[date] | None = frozenset({date(2026, 1, 26)}),
         special_sessions: frozenset[date] | None = frozenset(),
         allow_test_key: bool = True,
     ) -> None:
-        # The fixtures run on a synthetic October 2026 where every weekday trades. Default to no holidays so
-        # the real NSE table (which lists Dussehra 2026-10-20) never leaks in; None means the packaged table.
+        # The fixtures run on a synthetic October 2026 where every weekday trades. Default to one far-away 2026
+        # holiday so 2026 is covered (an empty calendar covers no year, so BreezeAccount refuses it) while the
+        # real NSE table (which lists Dussehra 2026-10-20) never leaks in; None means the packaged table.
         # Special sessions default to none for the same reason (the table lists Sunday 2026-11-08).
         self.holidays = holidays
         self.special_sessions = special_sessions
@@ -895,6 +897,137 @@ def test_the_service_replays_the_packaged_sunday_muhurat_session_when_no_special
     assert code_of(stack.mint(token)) == (423, "ORDERS_BLOCKED", "stop_open")
     state = stack.state(token)
     assert state["last_evaluated_session"] == "2026-11-08" and state["latches"] == ["stop"]
+    assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+
+def test_build_order_service_passes_synthetic_holidays_to_account_netting(tmp_path, metadata):
+    """BreezeAccount must use build_order_service's resolved holidays, not reopen the packaged table.
+
+    Tuesday 2026-10-13 is a synthetic holiday (not in the packaged NSE table). On Wednesday 2026-10-14,
+    a Monday 2026-10-12 sale still lagging in demat must be netted off because 2026-10-13 was closed;
+    reopening the packaged table misses the holiday and latches account_mismatch.
+    """
+    stack = OrderStack(
+        tmp_path,
+        metadata,
+        holidays=frozenset({date(2026, 10, 13)}),
+        special_sessions=frozenset(),
+    )
+    stack.clock.now = datetime(2026, 10, 14, 4, 30, tzinfo=timezone.utc)  # Wednesday 10:00 IST
+    for row in stack.transport.quote_book.values():
+        row["ltt"] = "14-Oct-2026 09:59:30"
+    stack.transport.quote_book["ABC"]["previous_close"] = 500.0
+    token = stack.login()
+    t = stack.transport
+    t.holdings = HttpResponse(200, {}, breeze_body([holding_row(ISIN_B, 20)]))
+    t.trades = HttpResponse(
+        200,
+        {},
+        breeze_body(
+            [
+                trade_row("ord-buy-1", "ABC", "Buy", 20, 500, "06-Oct-2026"),
+                trade_row("ord-sell-1", "ABC", "Sell", 10, 500, "12-Oct-2026"),
+            ]
+        ),
+    )
+    bars = {date(2026, 9, 30): 500.0}
+    for day_num in (6, 7, 8, 9, 12):  # no bar on synthetic holiday 13 Oct
+        bars[date(2026, 10, day_num)] = 500.0
+    t.bar_book["ABC"] = bars
+    resp = stack.mint(token)
+    assert resp.status_code == 200, resp.text
+    state = stack.state(token)
+    assert state["last_evaluated_session"] == "2026-10-12" and state["latches"] == []
+    assert stack.transport.order_endpoint_non_get() == []
+    assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+
+def test_build_order_service_passes_special_sessions_without_reopening_table_or_changing_settlement(
+    tmp_path, metadata, monkeypatch
+):
+    """When both holidays and special_sessions are supplied, BreezeAccount must not call load_calendar(),
+    RuleGuard replays the synthetic special session, and BreezeAccount keeps settlement days weekday-only."""
+    monkeypatch.setattr(
+        reads_mod,
+        "load_calendar",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("BreezeAccount reopened the packaged calendar")),
+    )
+    sunday = date(2026, 10, 18)
+    stack = OrderStack(
+        tmp_path,
+        metadata,
+        holidays=frozenset({date(2026, 1, 26)}),
+        special_sessions=frozenset({sunday}),
+    )
+    stack.clock.now = datetime(2026, 10, 19, 4, 30, tzinfo=timezone.utc)  # Monday 10:00 IST
+    for row in stack.transport.quote_book.values():
+        row["ltt"] = "19-Oct-2026 09:59:30"
+    stack.transport.quote_book["ABC"]["previous_close"] = 500.0
+    token = stack.login()
+    t = stack.transport
+    t.holdings = HttpResponse(200, {}, breeze_body([holding_row(ISIN_B, 20)]))
+    t.trades = HttpResponse(
+        200,
+        {},
+        breeze_body(
+            [
+                trade_row("ord-buy-1", "ABC", "Buy", 20, 500, "06-Oct-2026"),
+                trade_row("ord-sell-1", "ABC", "Sell", 10, 500, "16-Oct-2026"),  # Friday sale before Sunday special
+            ]
+        ),
+    )
+    bars = {date(2026, 9, 30): 500.0, sunday: 500.0}
+    day = date(2026, 10, 6)
+    while day <= date(2026, 10, 16):
+        if day.weekday() < 5:
+            bars[day] = 500.0
+        day += timedelta(days=1)
+    t.bar_book["ABC"] = bars
+    resp = stack.mint(token)
+    assert resp.status_code == 200, resp.text
+    state = stack.state(token)
+    assert state["last_evaluated_session"] == "2026-10-18" and state["latches"] == []
+    assert stack.transport.order_endpoint_non_get() == []
+    assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+
+def test_build_order_service_preserves_account_read_failed_refusal_for_uncovered_synthetic_calendar(
+    tmp_path, metadata
+):
+    """An empty synthetic holiday set covers no year, so BreezeAccount refuses before any account/quote/bar GET."""
+    stack = OrderStack(tmp_path, metadata, holidays=frozenset(), special_sessions=frozenset())
+    token = stack.login()
+    before = len(stack.transport.requests)
+    assert code_of(stack.mint(token)) == (503, "ORDERS_UNAVAILABLE", "account_read_failed")
+    new_paths = [urlsplit(u).path for _m, u, _h, _b in stack.transport.requests[before:]]
+    assert not any(
+        p.endswith(("/dematholdings", "/trades", "/order", "/quotes", "/historicalcharts"))
+        for p in new_paths
+    )
+    assert stack.state(token)["latches"] == []
+    assert stack.transport.order_endpoint_non_get() == []
+    assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+
+def test_build_order_service_uses_synthetic_future_year_coverage_for_account_snapshot(tmp_path, metadata):
+    """A synthetic 2027 holiday set covers 2027 in BreezeAccount instead of failing account_read_failed."""
+    stack = OrderStack(
+        tmp_path,
+        metadata,
+        holidays=frozenset({date(2027, 1, 26)}),
+        special_sessions=frozenset(),
+    )
+    stack.clock.now = datetime(2027, 1, 5, 4, 30, tzinfo=timezone.utc)  # Tuesday 10:00 IST
+    for row in stack.transport.quote_book.values():
+        row["ltt"] = "05-Jan-2027 09:59:30"
+    stack.transport.bar_book["TESTCO"][date(2026, 12, 31)] = 99.8
+    token = stack.login()
+    before = len(stack.transport.requests)
+    # BreezeAccount accepts 2027 coverage and reads the account; limits.evaluate still closes 2027 via packaged table.
+    assert code_of(stack.mint(token)) == (423, "ORDERS_BLOCKED", "session_closed")
+    new_paths = [urlsplit(u).path for _m, u, _h, _b in stack.transport.requests[before:]]
+    assert any(p.endswith("/dematholdings") for p in new_paths)
+    assert stack.transport.order_endpoint_non_get() == []
     assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
 
 
