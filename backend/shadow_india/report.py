@@ -20,6 +20,13 @@ OPEN_GAPS = (
     "Phase 65 blocked until the D-23 replay passes",
 )
 SESSION_SCOPE_UNKNOWN = "session_scope_unknown"
+RESEARCH_MODEL = "frozen strategy through the registered daily model, labelled research model"
+# D-35 is an expected sizing gap against the registered daily model. It is listed on every report.
+# It is not a defect and it does not pause entries.
+EXPECTED_DIVERGENCES = (
+    "D-35: shadow entries stay at the registered daily model's reference-close size, capped at the limit price, and are never larger",
+)
+SIGNAL_REPLAY_MISMATCH = "signal_replay_mismatch"
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,11 @@ class ShadowReport:
     attempts: tuple[AttemptRow, ...]
     marks: tuple[MarkRow, ...]
     account: AccountFigures | None
+    expected_divergences: tuple[str, ...]
+    signal_replay_status: str
+    research_model: str
+    replay_divergence_reasons: tuple[str, ...]
+    replay_verdicts: tuple[str, ...]
 
 
 def build_report(records: Sequence[Mapping[str, Any]], *, run_class: str, seq: int, head: str) -> ShadowReport:
@@ -104,6 +116,11 @@ def build_report(records: Sequence[Mapping[str, Any]], *, run_class: str, seq: i
         attempts=tuple(_attempt_rows(attempts, fills, intents)),
         marks=tuple(_marks(records)),
         account=_account(records),
+        expected_divergences=EXPECTED_DIVERGENCES,
+        signal_replay_status=_signal_replay_status(records),
+        research_model=RESEARCH_MODEL,
+        replay_divergence_reasons=_replay_reasons(records),
+        replay_verdicts=_replay_verdicts(records),
     )
 
 
@@ -207,6 +224,38 @@ def _account(records: Sequence[Mapping[str, Any]]) -> AccountFigures | None:
         held_capital=_money(latest.get("held_capital")) or Decimal("0"),
         reserved_exits=_money(latest.get("reserved_exits")) or Decimal("0"),
     )
+
+
+def _signal_replay_status(records: Sequence[Mapping[str, Any]]) -> str:
+    for record in records:
+        kind = record.get("kind")
+        if kind == "pause" and record.get("event") == SIGNAL_REPLAY_MISMATCH:
+            return "mismatch"
+        if kind == "replay_defect" and record.get("code") == SIGNAL_REPLAY_MISMATCH:
+            return "mismatch"
+    return "not_checked"
+
+
+def _replay_reasons(records: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    reasons: list[str] = []
+    for record in records:
+        if record.get("kind") != "vm_replay":
+            continue
+        for reason in record.get("divergence_reasons") or ():
+            if isinstance(reason, str) and reason not in reasons:
+                reasons.append(reason)
+    return tuple(reasons)
+
+
+def _replay_verdicts(records: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    verdicts: list[str] = []
+    for record in records:
+        if record.get("kind") != "vm_replay":
+            continue
+        verdict = record.get("verdict")
+        if isinstance(verdict, str) and verdict not in verdicts:
+            verdicts.append(verdict)
+    return tuple(verdicts)
 
 
 def _session_day(record: Mapping[str, Any]) -> str:

@@ -11,9 +11,10 @@ the next session date. A clock outside the pinned window is INCONCLUSIVE and doe
 CAS class comes from ``resolve_broker`` for the exact session date and the manifest procedure
 version. There is no carry-forward and no ``resolve_symbol``. k=1, k=2 and k=3 run in one
 ``simulate_intraday`` call per symbol-day. Only the k=3 filled or partial quantity is marked for
-booking. The booked charge amount stays the zero placeholder. The reconciliation slice compares a
-recorded component breakdown when one exists, and leaves the placeholder unverified instead of
-inventing a rupee amount.
+booking. With no pinned charge schedule the booked amount stays the zero placeholder. When a
+``ChargeSchedule`` set is supplied, the booked total is the Phase 60 contract-note estimate for
+that k=3 fill, and the six preview-mapped components travel with it. A missing schedule is never
+priced from a guess.
 """
 
 from __future__ import annotations
@@ -24,8 +25,11 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from costs.core import IST, InputError, Side
+from costs.charges import ContractNoteEstimate, price_trade_day
+from costs.contract_note import PREVIEW_ORDER_LINE_MAP
+from costs.core import IST, CostModelError, InputError, Side, TradeFill, require_text
 from costs.fills import BandUnavailable, PriceBand, TickSize
+from costs.schedule import ChargeSchedule, PricingBasis, ScheduleSet
 from costs.intraday_fills import (
     SAME_DAY_FETCH_RULE,
     BhavcopyDay,
@@ -110,6 +114,7 @@ class CloseFill:
     icici_row_sha256: str | None = None
     volume_ratio: Decimal | None = None
     breeze_close: Decimal | None = None
+    components: tuple[tuple[str, Decimal], ...] = ()
 
 
 EvidenceFetcher = Callable[[CloseAttempt], IntradayEvidence | None]
@@ -174,6 +179,7 @@ class IntradayFillPort:
         bhavcopy_for: BhavcopyFor,
         next_session_for: NextSessionFor,
         session_facts: SessionFacts | None = None,
+        charge_schedules: ScheduleSet | None = None,
     ) -> None:
         self._schedule = schedule
         self._clock = clock
@@ -184,6 +190,13 @@ class IntradayFillPort:
         self._bhavcopy_for = bhavcopy_for
         self._next_session_for = next_session_for
         self._session_facts = session_facts or SessionFacts(True, schedule.session_timing_version)
+        self._charge_schedules = charge_schedules
+
+    @property
+    def charge_schedules(self) -> ScheduleSet | None:
+        """The pinned charge-schedule set, when close was asked to price bookings."""
+
+        return self._charge_schedules
 
     def fill(self, query: object) -> None:
         raise InputError("close uses close_attempts; the per-query fill path does not book")
@@ -339,13 +352,21 @@ class IntradayFillPort:
             quantity = price = charges = None
         elif bookable:
             outcome, reason = k3.outcome, k3.reason
-            quantity, price, charges = Decimal(k3.filled_quantity), k3.fill_price, Decimal("0")
+            quantity, price = Decimal(k3.filled_quantity), k3.fill_price
+            priced = self._priced_charges(result, k3.filled_quantity, k3.fill_price)
+            if priced is None:
+                charges, schedule_sha, components = Decimal("0"), result.schedule_hash, ()
+            else:
+                charges, schedule_sha, components = priced
             release = DAY_EXPIRY if k3.filled_quantity < result.requested_quantity else None
         else:
             outcome, reason, release = k3.outcome, k3.reason, DAY_EXPIRY
             quantity = price = charges = None
+            schedule_sha, components = result.schedule_hash, ()
         icici = result.cas_icici_ref if isinstance(result.cas_icici_ref, dict) else None
         rule = result.evidence_fetch_rule or window_rule
+        if not bookable:
+            schedule_sha, components = result.schedule_hash, ()
         return CloseFill(
             intent_id=result.intent_id,
             outcome=outcome,
@@ -353,7 +374,7 @@ class IntradayFillPort:
             quantity=quantity,
             price=price,
             charges=charges,
-            schedule_sha256=result.schedule_hash,
+            schedule_sha256=schedule_sha,
             scenario_set_sha256=result.schedule_hash,
             result_hash=result.result_hash,
             evidence_fetch_rule=rule,
@@ -375,7 +396,31 @@ class IntradayFillPort:
             icici_row_sha256=None if icici is None else icici.get("row_sha256"),
             volume_ratio=result.volume_ratio,
             breeze_close=breeze_close,
+            components=components,
         )
+
+    def _priced_charges(
+        self, result: IntradayAttemptResult, quantity: int, price: Decimal
+    ) -> tuple[Decimal, str, tuple[tuple[str, Decimal], ...]] | None:
+        """Price one booked fill from the pinned schedule. No schedule keeps the zero placeholder."""
+
+        if self._charge_schedules is None:
+            return None
+        side = result.side if isinstance(result.side, Side) else _side(str(result.side))
+        try:
+            schedule = self._charge_schedules.for_date(result.session_date)
+            estimate = price_close_fill(
+                order_id=result.intent_id,
+                isin=result.isin,
+                side=side,
+                quantity=quantity,
+                price=price,
+                trade_date=result.session_date,
+                schedule=schedule,
+            )
+        except (CostModelError, KeyError) as exc:
+            raise InputError("close charge schedule could not price the booked fill") from exc
+        return estimate.total, estimate.schedule_hash, component_amounts(estimate)
 
 
 def _last_bar_close(evidence: IntradayEvidence) -> Decimal | None:
@@ -394,3 +439,39 @@ def _side(value: str) -> Side:
         return Side(str(value).upper())
     except ValueError as exc:
         raise InputError(f"side {value!r} is not BUY or SELL") from exc
+
+
+def price_close_fill(
+    *,
+    order_id: str,
+    isin: str,
+    side: Side,
+    quantity: int,
+    price: Decimal,
+    trade_date: date,
+    schedule: ChargeSchedule,
+) -> ContractNoteEstimate:
+    """One k=3 fill priced on the pinned schedule. The basis is that schedule's version."""
+
+    fill = TradeFill(
+        require_text(order_id, "order_id"),
+        isin,
+        schedule.exchange,
+        side,
+        quantity,
+        price,
+        trade_date,
+    )
+    return price_trade_day(
+        (fill,),
+        schedule,
+        workspace=schedule.workspace,
+        currency=schedule.currency,
+        pricing_basis=PricingBasis.pinned(schedule.version),
+    )
+
+
+def component_amounts(estimate: ContractNoteEstimate) -> tuple[tuple[str, Decimal], ...]:
+    """The six preview-order names and the contract-note amounts they map to."""
+
+    return tuple((field, estimate.line(target)) for field, target in PREVIEW_ORDER_LINE_MAP.items())

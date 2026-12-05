@@ -1449,3 +1449,30 @@ def test_cli_decide_records_session_icici_nse_symbol_on_intent_evidence(tmp_path
     ]
     assert {e["stock_code"] for e in audit(built)} == {CANBK_CODE, STEADY_CODE}
     assert built.vm.http.order_calls() == [("POST", "/v1/orders/intents")] * 2
+
+
+def test_close_wires_the_intraday_fill_port_and_the_morning_clock_stays_offline(env, capsys):
+    from shadow_india.fills_port import IntradayFillPort
+
+    opened(env, capsys)
+    decide = env.factory()(decide_args(env))
+    try:
+        assert isinstance(decide.runner._ports.fills, runner_module.NoPostSubmissionEvidence)
+        assert decide.runner._ports.preview is None
+    finally:
+        decide.shutdown()
+    reads_before, vm_before = len(env.reads.paths), len(env.vm.http.calls)
+    close_args = SimpleNamespace(
+        command="close", root=env.root, run_id=RUN, session=SESSION, private_dir=env.private, forbidden_source=None,
+    )
+    runtime = env.factory()(close_args)
+    try:
+        fills = runtime.runner._ports.fills
+        assert isinstance(fills, IntradayFillPort)
+        assert fills.charge_schedules is not None and runtime.runner._ports.preview is not None
+        closed = runtime.runner.close(SESSION)
+        assert closed.outcome == "ok"
+        touched = env.reads.paths[reads_before:] + [path for _method, path in env.vm.http.calls[vm_before:]]
+        assert not [path for path in touched if "preview" in path or "intraday" in path]
+    finally:
+        runtime.shutdown()

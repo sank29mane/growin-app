@@ -241,11 +241,18 @@ def compare_charges(
     recorded_lines: Mapping[str, Any] | None = None,
     preview: Mapping[str, Any] | None = None,
     estimate: ContractNoteEstimate | None = None,
+    tolerance: Decimal = CHARGE_TOLERANCE,
 ) -> ChargeVerdict:
-    """Compare recorded components with a supplied preview. Zero booked charges with no lines stay unverified."""
+    """Compare recorded components with a supplied preview. Zero booked charges with no lines stay unverified.
+
+    ``tolerance`` is forwarded to the component row and to ``compare_preview``. The close path passes
+    ``Decimal("0.01")`` explicitly. The preview helper's own default is wider and must not be inherited.
+    """
 
     if booked_charges is not None and type(booked_charges) is not Decimal:
         raise ReconciliationError("charges_must_be_decimal")
+    if type(tolerance) is not Decimal:
+        raise ReconciliationError("tolerance_must_be_decimal")
     lines = recorded_lines or {}
     has_lines = any(lines.get(name) is not None for name in CHARGE_COMPONENTS)
     if not has_lines:
@@ -254,10 +261,10 @@ def compare_charges(
     if estimate is None:
         missing = tuple(name for name in CHARGE_COMPONENTS if lines.get(name) is None)
         return ChargeVerdict("unverified", False, False, missing or CHARGE_COMPONENTS, NOT_VERIFIABLE)
-    breaches, missing = _component_breaches(lines, estimate)
+    breaches, missing = _component_breaches(lines, estimate, tolerance)
     defect = False
     if preview is not None:
-        defect = not compare_preview(preview, estimate, tolerance=CHARGE_TOLERANCE).passed
+        defect = not compare_preview(preview, estimate, tolerance=tolerance).passed
     if breaches:
         return ChargeVerdict("breach", True, defect, missing, NOT_VERIFIABLE)
     if defect:
@@ -458,7 +465,7 @@ def _band_change_for_missing_snapshot(text: str) -> bool:
 
 
 def _component_breaches(
-    recorded: Mapping[str, Any], estimate: ContractNoteEstimate
+    recorded: Mapping[str, Any], estimate: ContractNoteEstimate, tolerance: Decimal
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     model = {line.name: line.amount for line in estimate.lines}
     breaches: list[str] = []
@@ -473,7 +480,7 @@ def _component_breaches(
         if modelled is None:
             missing.append(field)
             continue
-        if abs(amount - modelled) > CHARGE_TOLERANCE:
+        if abs(amount - modelled) > tolerance:
             breaches.append(field)
     return tuple(breaches), tuple(missing)
 

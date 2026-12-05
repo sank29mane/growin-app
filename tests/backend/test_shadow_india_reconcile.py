@@ -385,3 +385,60 @@ def _recorded() -> dict[str, Decimal]:
 
 def _preview() -> dict[str, str]:
     return {key: format(value, "f") for key, value in _recorded().items()}
+
+
+def test_one_paisa_tolerance_catches_a_two_paisa_component_and_preview_drift():
+    """₹0.02 is a breach at the close's ₹0.01. The preview helper's ₹0.05 default would hide it."""
+
+    estimate = _estimate()
+    recorded = {**_recorded(), "brokerage": Decimal("1.02")}
+    preview = {**_preview(), "brokerage": "1.02"}
+    tight = compare_charges(
+        booked_charges=Decimal("2.00"),
+        recorded_lines=recorded,
+        preview=preview,
+        estimate=estimate,
+        tolerance=Decimal("0.01"),
+    )
+    assert tight.pauses_entries is True and tight.cost_schedule_defect is True
+    wide = compare_charges(
+        booked_charges=Decimal("2.00"),
+        recorded_lines=recorded,
+        preview=preview,
+        estimate=estimate,
+        tolerance=Decimal("0.05"),
+    )
+    assert wide.pauses_entries is False and wide.cost_schedule_defect is False
+
+
+def test_report_lists_the_d35_sizing_gap_and_a_signal_replay_mismatch(tmp_path):
+    store = make_store(tmp_path)
+    built = _report(store)
+    assert built.expected_divergences == (
+        "D-35: shadow entries stay at the registered daily model's reference-close size, "
+        "capped at the limit price, and are never larger",
+    )
+    assert built.signal_replay_status == "not_checked"
+    assert built.research_model == "frozen strategy through the registered daily model, labelled research model"
+    assert built.replay_divergence_reasons == () and built.replay_verdicts == ()
+    store.append("vm_replay", {
+        "verdict": "FAIL",
+        "build_commit": "a" * 40,
+        "build_digest": SHA,
+        "limits_sha256": SHA,
+        "mint_limits_sha256": SHA,
+        "intents_compared": 1,
+        "no_intents": False,
+        "divergence_reasons": ["D-35"],
+    })
+    replayed = _report(store)
+    assert replayed.replay_verdicts == ("FAIL",) and replayed.replay_divergence_reasons == ("D-35",)
+    assert replayed.signal_replay_status == "not_checked"
+    store.append("replay_defect", {"code": "signal_replay_mismatch", "detail": "unresolved"})
+    assert _report(store).signal_replay_status == "mismatch"
+    (tmp_path / "paused").mkdir()
+    paused = make_store(tmp_path / "paused", session_id="s-20261022")
+    paused.append("pause", {
+        "event": "signal_replay_mismatch", "scope": "entries", "reason": "close signal replay diverged",
+    })
+    assert _report(paused).signal_replay_status == "mismatch"
