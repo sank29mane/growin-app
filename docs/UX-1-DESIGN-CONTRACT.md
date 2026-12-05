@@ -46,7 +46,8 @@ Neon palette, [Growin/Color+Extension.swift](Growin/Color+Extension.swift):
 
 | Lines | What is there | Lock it breaks |
 | --- | --- | --- |
-| 4–14 | `stitchNeonIndigo` `#6366F1`, cyan `#06B6D4`, purple `#A855F7`, green `#10B981`, yellow `#F59E0B`, aliased to `growinPrimary`, `growinSecondary`, `growinAccent` | This is the SaaS palette [docs/STITCH_STRATEGY.md](docs/STITCH_STRATEGY.md) line 6 says to leave. It is still the default button color. |
+| 4–9 | `stitchNeonIndigo` `#6366F1`, cyan `#06B6D4`, purple `#A855F7`, `stitchNeonGreen` `#10B981`, `stitchNeonYellow` `#F59E0B` | This is the SaaS palette [docs/STITCH_STRATEGY.md](docs/STITCH_STRATEGY.md) line 6 says to leave. It is still the default button color. Green and yellow are these stitch names, not the three brand aliases. |
+| 12–14 | `growinPrimary`, `growinSecondary`, and `growinAccent` alias indigo, cyan, and purple only | `growinGreen` is the green alias, and it is on line 34. |
 | 17–18 | `growinDarkBg` `#0A0A0B`, `growinSurface` `#141416` | A second charcoal, 1 digit off `brutalRecessed` / not the same as `brutalCharcoal`. |
 | 26–29 | `primaryGradient` indigo to purple | Decoration the brutal system does not have. |
 | 33–35 | `growinRed` `#F43F5E`, `growinGreen` = emerald `#10B981`, `growinOrange` = amber `#F59E0B` | Saturated green and rose. `#F43F5E` will collide with BREACH and the LIVE MICRO chip. |
@@ -117,7 +118,7 @@ Current money colors are saturated, and the sign is optional.
 | Lines | Behavior |
 | --- | --- |
 | [Growin/ThemeComponents.swift](Growin/ThemeComponents.swift) 608–616 | Low confidence is `growinRed`. High confidence is `stitchNeonGreen`. A weak probability is not a halt. |
-| 825–831 | `FinancialMetricView` paints up `stitchNeonGreen` and down `growinRed`, inside a capsule. The arrow implies direction. The string `change` is not required to start with `+` or `−`. |
+| 825–835 | `FinancialMetricView` paints up `stitchNeonGreen` and down `growinRed` at line 831. The tinted background is line 834. `.clipShape(Capsule())` is line 835. The arrow implies direction. The string `change` is not required to start with `+` or `−`. |
 | 919–922 | `TechnicalLedgerRow` paints up `brutalChartreuse` and down `growinRed`. Chartreuse on a profit figure spends the halt CTA color. |
 | [Growin/GrowinApp.swift](Growin/GrowinApp.swift) 97–102 | Menu row `Total Value: £…` and `Day's P&L:` with `.green` / `.red`. Positive prefix is `+`. Negative relies on the number's own sign. Currency is GBP. |
 | [Growin/Services/PortfolioSummaryObserver.swift](Growin/Services/PortfolioSummaryObserver.swift) 45–48 | Menu label `G: +£…` or `G: £…`, icon `chart.line.uptrend.xyaxis` or `chart.line.downtrend.xyaxis`. This is the Q7 defect in code. |
@@ -189,7 +190,7 @@ What exists instead:
 | [Growin/ThemeComponents.swift](Growin/ThemeComponents.swift) 487–562 | `SlideToConfirm` is a 300×56 capsule, indigo fill, white circle handle. That is a signing gesture. Tier 3 must not reuse it. |
 | 425–467 | `ErrorCard` is a glass card titled `SIMULATION ERROR`, rose octagon, `RETRY PROTOCOL` in a capsule. A halt is not a simulation error and not a capsule. |
 | 89–136 | `GlassCard` takes `cornerRadius` (default 20) and then clips to `Rectangle()` at line 108. The radius is dead. Hover scales to 1.015 and adds a blur and a shadow. Tier 3 does not use this card. |
-| [Growin/Core/SovereignPrimitives.swift](Growin/Core/SovereignPrimitives.swift) 16–23, 42–50, 64–70 | 0-radius rectangles, 1 px white borders, 2 px hard offset. Right geometry family. Wrong job: there is no 8 px red edge and no single chartreuse action. |
+| [Growin/Core/SovereignPrimitives.swift](Growin/Core/SovereignPrimitives.swift) 16–23, 42–50, 64–70 | 16–23 is a 0-radius rectangle and a 1 px border, with no offset. Line 44 offsets the card by 2 px. Line 69 offsets the pressed button by 2 px. Right geometry family. Wrong job: there is no 8 px red edge and no single chartreuse action. |
 
 Tier-3 specification for the later Swift change:
 
@@ -221,7 +222,8 @@ Invented chrome already on screen:
 | Lines | Invention |
 | --- | --- |
 | Sidebar 14–17, 35–40 | `ALPHA v1.30`, `MARKET: LONDON`, `AGENT: JULES-01` |
-| [docs/mac_native_architecture.md](docs/mac_native_architecture.md) 40–48 | M4 partition, ANE under 10 ms, named models, a 28 GB memory rule |
+| [docs/mac_native_architecture.md](docs/mac_native_architecture.md) 33 | Named models: Gemma 4 26B A4B MoE and Nemotron-Cascade-2 30B |
+| [docs/mac_native_architecture.md](docs/mac_native_architecture.md) 40–48 | M4 partition table. Line 47 is the 28 GB memory rule. Line 48 is ANE under 10 ms. |
 
 The architecture doc may keep hardware notes for engineers. Window chrome, Stitch frames, and sidebar footnotes must not repeat them. The theme files do not currently print HSM, TPM, or a masked account id. The lint in 1.4 is what keeps it that way. [Growin/Models/TradeApprovalModels.swift](Growin/Models/TradeApprovalModels.swift) already says a practice proposal never carries an account id. The UI must not reconstruct one.
 
@@ -229,11 +231,13 @@ The architecture doc may keep hardware notes for engineers. Window chrome, Stitc
 
 | File:lines | Radius / chrome | Verdict |
 | --- | --- | --- |
-| `SovereignPrimitives.swift` 16–23, 42–50 | `Rectangle`, 0 radius, 1 px border, 2 px offset | Keep the rectangles. Drop the offset on the tier-3 sheet. |
+| `SovereignPrimitives.swift` 16–23 | `Rectangle`, 0 radius, 1 px border on line 23. No offset. | Keep the rectangle. |
+| `SovereignPrimitives.swift` 42–50 | Card: 2 px offset on line 44, 1 px border on line 50 | Keep the rectangle. Drop the offset on the tier-3 sheet. |
+| `SovereignPrimitives.swift` 64–70 | Button: 1 px border on line 68, 2 px press offset on line 69 | Section 1.5 cites this span. Drop the offset on the tier-3 sheet. |
 | `SovereignSidebar.swift` 46 | 1 px border, no corner radius | 0 radius stays. |
 | `ThemeComponents.swift` 91–108 | `cornerRadius` stored, clip is `Rectangle` | Delete the dead parameter when UX-1 touches this file. |
 | `ThemeComponents.swift` 129–134 | shadow radius 20, hover scale 1.015 | Remove. |
-| `ThemeComponents.swift` 186, 499–522, 650–661, 779–784, 834 | shadows and capsules on buttons, slide-to-confirm, confidence, badges, P&L | Capsules leave the money and halt surfaces. |
+| `ThemeComponents.swift` 186, 499–522, 650–661, 779–784, 834–835 | shadows and capsules on buttons, slide-to-confirm, confidence, badges, P&L | Capsules leave the money and halt surfaces. Line 834 is the P&L tint. Line 835 is `.clipShape(Capsule())`. |
 | `ThemeComponents.swift` 46–86 | animated indigo mesh, blur 100–140 | Delete from any screen in the prompt pack. |
 | `Color+Extension.swift` 53–76 | hex initializer | Keep. Point new tokens at it. Do not add a second hex helper. |
 
