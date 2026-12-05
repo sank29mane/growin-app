@@ -45,7 +45,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 GENESIS = "0" * 64
 MANIFEST_SCHEMA = "shadow-india-manifest/1"
-RUN_CLASSES = frozenset({"plumbing", "qualifying"})
+RUN_CLASSES = frozenset({"plumbing", "qualifying", "offline_exercise"})
 IST = timezone(timedelta(hours=5, minutes=30))
 
 DIR_MODE = 0o700
@@ -168,7 +168,21 @@ SCHEMAS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     "booking_refused": ({"intent_id": "id", "booking_id": "id", "code": "code"}, {}),
     "fill_result": (
         {"intent_id": "id", "attempt_id": "id", "outcome": "code"},
-        {"filled_quantity": "dec", "price": "dec", "charges": "dec", "scenario": "code", "reason": "code"},
+        {
+            "filled_quantity": "dec", "price": "dec", "charges": "dec", "scenario": "code", "reason": "code",
+            # 64-04 close provenance. All optional, so a record written before this slice still validates.
+            "schedule_sha256": "sha", "scenario_set_sha256": "sha", "result_hash": "sha",
+            "k1_outcome": "code", "k1_reason": "code", "k1_filled_quantity": "dec",
+            "k2_outcome": "code", "k2_reason": "code", "k2_filled_quantity": "dec",
+            "k3_outcome": "code", "k3_reason": "code", "k3_filled_quantity": "dec",
+            "evidence_fetch_rule": "code",
+            "cas_class": "code", "cas_sub_reason": "code", "cas_detail": "text",
+            "snapshot_date": "date", "snapshot_sha256": "sha", "index_sha256": "sha",
+            "procedure_version": "int", "spec_sha256": "sha", "impl_sha256": "sha",
+            "u24_status": "code",
+            "icici_snapshot_date": "date", "icici_snapshot_sha256": "sha", "icici_row_sha256": "sha",
+            "volume_ratio": "dec",
+        },
     ),
     "expiry": ({"intent_id": "id", "reason": "code"}, {"released_quantity": "dec"}),
     "mark": (

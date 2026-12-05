@@ -9,23 +9,20 @@ Never here: a real metadata server, VM, broker, Breeze, ICICI, GCP, key, Keychai
 with the same standing assertions: the VM saw only mints (plus the 63 rows' own authorize), Breeze saw no non-GET, the
 metadata fake saw GET only, and every ``http.client`` connection the process opened (the kill reader's client) went to the one loopback fake.
 
-Rows that need the 64-04 close step or 64-05 acceptance are skipped with a reason below, not faked, and the offline_exercise
-run class is a skip too (it does not exist in ``evidence.RUN_CLASSES``). This file edits no product code.
+``offline_exercise`` is a run class. The exercise world itself still opens as plumbing; one row opens a run labelled
+``offline_exercise``. The 64-05 acceptance row stays skipped. This file edits no product code.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
-import base64
-import dataclasses
-import inspect
 import json
 import pkgutil
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,11 +34,9 @@ import shadow_india
 import shadow_india.runner as runner_module
 import test_shadow_india_runner as rt
 import relay_orders_support as ros
-from shadow_india import __main__ as cli
 from shadow_india import policy
-from shadow_india.admission import ShadowAbort
 from shadow_india.evidence import RUN_CLASSES, EvidenceCorrupt, EvidenceStore
-from shadow_india.runner import ENTRY_CASH_BUFFER, FillOutcome, FillQuery, session_id_for
+from shadow_india.runner import ENTRY_CASH_BUFFER, session_id_for
 from shadow_india_fake_signer_support import (
     ConnectionSpy,
     ExerciseMetadata,
@@ -119,7 +114,7 @@ def make_exercise(tmp_path, monkeypatch, signer, spy, runner_patches):
     built: list[Exercise] = []
     servers: list[MetadataFake] = []
 
-    def make(*, body: bytes | None = b"blocked", status: int = 200, delay: float = 0.0, entries: tuple[str, ...] = ("AAA", "BBB", "CCC")):
+    def make(*, body: bytes | None = b"blocked", status: int = 200, delay: float = 0.0, entries: tuple[str, ...] = ("AAA", "BBB", "CCC"), run_class: str = "plumbing"):
         metadata = ExerciseMetadata(body=body, status=status, delay=delay)
         serve(metadata)
         servers.append(metadata)
@@ -130,7 +125,7 @@ def make_exercise(tmp_path, monkeypatch, signer, spy, runner_patches):
         monkeypatch.setattr(runner_module, "evaluate_session", script)
         monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
         vm = rt.Vm(tmp_path, metadata)
-        world = rt.build_world(tmp_path, vm, script=script)
+        world = rt.build_world(tmp_path, vm, script=script, run_class=run_class)
         script.result = rt.evaluated(*entries)
         exercise = Exercise(world, metadata, signer, spy, tmp_path)
         built.append(exercise)
@@ -203,14 +198,23 @@ def test_an_exercise_runs_in_its_own_tmp_run_directory_and_opens_no_other_databa
     assert ex.world.vm.audit_path.resolve().is_relative_to(tmp_path.resolve())
     on_disk = [Path(d).resolve() for d in opened if d != ":memory:"]
     assert on_disk and all(path.is_relative_to(tmp_path.resolve()) for path in on_disk)
-    assert ex.evidence.manifest.run_class == "plumbing"  # see the skip below: offline_exercise is not a run class yet
+    assert ex.evidence.manifest.run_class == "plumbing"  # this world stays plumbing; the labelled row is next
     deployed = (Path.home() / "Library" / "Application Support" / "Growin", ROOT / "private")
     assert not any(ex.world.root.resolve().is_relative_to(base.resolve()) for base in deployed)
 
 
-def test_evidence_is_labelled_offline_exercise():
-    assert "offline_exercise" not in RUN_CLASSES  # the label the plan asks for does not exist
-    pytest.skip("needs product code: evidence.RUN_CLASSES has no offline_exercise, and this PR edits tests only")
+def test_evidence_is_labelled_offline_exercise(make_exercise):
+    """A run opened as offline_exercise keeps that class on the manifest and on every hash-chained record."""
+
+    assert "offline_exercise" in RUN_CLASSES
+    ex = make_exercise(run_class="offline_exercise", entries=("AAA",))
+    teach_the_vm_the_names(ex, "AAA")
+    assert ex.decide().status == "done"
+    closed = ex.runner.close(S)
+    assert closed.outcome == "ok"
+    assert ex.evidence.manifest.run_class == "offline_exercise"
+    labelled = ex.evidence.records()
+    assert labelled and {row["run_class"] for row in labelled} == {"offline_exercise"}
 
 
 def test_acceptance_refuses_any_offline_exercise_record_inside_a_counted_run():
@@ -219,13 +223,27 @@ def test_acceptance_refuses_any_offline_exercise_record_inside_a_counted_run():
     pytest.skip("needs 64-05 acceptance")
 
 
-def test_a_restart_between_decide_and_close_pauses_and_recovers_through_sl9():
-    # Task 1's close step takes a fill source on the runner's ports. Today ``close`` takes only the session and the
-    # default port knows nothing after the submission. Either one changing means Task 1 landed: write the row.
-    assert tuple(inspect.signature(runner_module.ShadowRunner.close).parameters) == ("self", "session")
-    fills = {f.name: f for f in dataclasses.fields(runner_module.RunnerPorts)}["fills"]
-    assert fills.default_factory is runner_module.NoPostSubmissionEvidence, "Task 1 landed: replace this skip with the row"
-    pytest.skip("needs 64-04 Task 1 close step")
+def test_a_restart_between_decide_and_close_pauses_and_recovers_through_sl9(make_exercise):
+    """Kill the process after decide. Reopen, then close. SL-9 never POSTs and does not invent a booking."""
+
+    ex = make_exercise()
+    teach_the_vm_the_names(ex, "AAA", "BBB", "CCC")
+    report = ex.decide()
+    assert report.status == "done"
+    posts = list(ex.order_posts())
+    intent_ids = [row["intent_id"] for row in ex.records("intent")]
+    decision_ids = [row["intent_id"] for row in ex.records("vm_decision")]
+    assert posts and intent_ids and decision_ids == intent_ids
+    again = ex.world.rebuild()
+    ex.world = again  # teardown closes the live ledger
+    closed = again.runner.close(S)
+    assert closed.outcome == "ok"
+    assert again.order_posts() == posts  # recovery reads the ledger; it does not mint again
+    assert [row["intent_id"] for row in again.records("intent")] == intent_ids
+    assert [row["intent_id"] for row in again.records("vm_decision")] == decision_ids
+    assert again.records("booking_done") == [] and again.records("booking_intent") == []
+    inconclusive = [row["intent_id"] for row in again.records("attempt_inconclusive")]
+    assert inconclusive == intent_ids
 
 
 # =====================================================================================================================

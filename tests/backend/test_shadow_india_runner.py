@@ -3327,6 +3327,39 @@ def test_decide_refuses_icici_master_missing_if_snapshot_on_returns_wrong_date_r
         built.inputs.store.close()
 
 
+def test_decide_refuses_icici_master_invalid_when_lookup_is_ambiguous(tmp_path, vm, monkeypatch):
+    """An ambiguous stock-code lookup is icici_master_invalid before any quote, mint, or prepare."""
+
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    built = build_world(tmp_path, vm, script=script)
+    script.result = evaluated("AAA")
+
+    def ambiguous(store, snapshot, stock_code):
+        raise PilotDataError("stock_code_ambiguous", "stock_code has more than one live row")
+
+    monkeypatch.setattr(
+        runner_module,
+        "security_master",
+        SimpleNamespace(
+            snapshot_on=security_master.snapshot_on,
+            lookup_stock_code=ambiguous,
+        ),
+    )
+    try:
+        report = built.decide(S)
+        assert report.intents == []
+        assert report.skipped == [(ISINS["AAA"], "icici_master_invalid:stock_code_ambiguous")]
+        assert built.records("intent") == []
+        assert built.quotes.asked == []
+        assert built.order_posts() == []
+        assert built.ledger.list_orders() == []
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()
+
+
 def test_exit_and_hand_flatten_use_exact_session_icici_nse_symbol_and_refuse_when_missing(
     tmp_path, vm, monkeypatch
 ):
