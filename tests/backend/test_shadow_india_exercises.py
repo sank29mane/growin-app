@@ -35,6 +35,7 @@ import shadow_india.runner as runner_module
 import test_shadow_india_runner as rt
 import relay_orders_support as ros
 from shadow_india import policy
+from shadow_india.reconcile import log_review
 from shadow_india.evidence import RUN_CLASSES, EvidenceCorrupt, EvidenceStore
 from shadow_india.runner import ENTRY_CASH_BUFFER, session_id_for
 from shadow_india_fake_signer_support import (
@@ -547,7 +548,8 @@ def test_a_held_out_halve_credits_no_cash_to_an_entry_that_runs_beside_it(make_e
 
 
 def test_an_unfilled_exit_keeps_its_shares_reserved_until_the_day_expires_then_stays_owed_and_the_stop_latch_blocks_buys(make_exercise):
-    """Break-proof: have the runner ignore ``entry_block_reasons`` and the second decide admits a new entry: this fails."""
+    """Break-proof: have the runner ignore ``entry_block_reasons`` and the second decide admits a new entry: this fails.
+    Drop the D-30 refusal and the decide before ``log_review`` succeeds: this fails."""
     ex = make_exercise()
     stop_setup(ex)
     ex.script.result = rt.evaluated("BBB", entries=False)
@@ -563,6 +565,15 @@ def test_an_unfilled_exit_keeps_its_shares_reserved_until_the_day_expires_then_s
     assert ex.runner._portfolio.buys_blocked()
     buys = len(rt.intents_of(ex.world, "BUY"))
     ex.script.result = rt.evaluated("DDD")  # an entry candidate with a slot free: only the stop latch is in its way
+    assert [r["code"] for r in ex.records("review_required")] == ["no_post_submission_evidence"]
+    with pytest.raises(runner_module.DecideRefused) as refused:
+        ex.decide()  # one plumbing session, every attempt inconclusive: the rate is over 30 percent
+    assert refused.value.code == "inconclusive_review_required"
+    log_review(
+        ex.evidence,
+        "no_post_submission_evidence",
+        "operator accepts the R-14 gap policy and the R-15 band",
+    )
     again_report = ex.decide()
     assert_a_slot_is_free(ex)
     assert "stop_open" in entry_blocked_reasons(again_report, rt.ISINS["DDD"])
