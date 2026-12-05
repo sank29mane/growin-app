@@ -113,25 +113,28 @@ wins and this file is wrong.
 
 ## The VM routes and reads (63-05)
 
-- **Where.** `create_app(..., orders=OrderService)` mounts the five O2 routes and the 64-10 key read (six). `main.build_app` always builds the
-  service from `limits_path` and `order_key_path` in relay.json (defaults `/etc/growin-gateway/limits.json` and
-  `/etc/growin-gateway/order-key.json`) and the StateDirectory. The limits and key files are loaded once, at start.
+- **Where.** `create_app(..., orders=OrderService)` mounts all seven `/v1/orders/*` routes: the five O2 routes and the
+  64-10 `key` read via `mount_order_routes`, plus the 64-05 Task 2b `build` identity via `mount_build_route`
+  (`orders/build.py`). `main.build_app` always builds the service from `limits_path` and `order_key_path` in relay.json
+  (defaults `/etc/growin-gateway/limits.json` and `/etc/growin-gateway/order-key.json`) and the StateDirectory. The
+  limits and key files are loaded once, at start.
 - **Contract per path.** `/v1/orders/` (trailing slash) is `growin-orders/1`; everything else, including the bare
   `/v1/orders`, stays `growin-relay/1`. The header is checked against the path's own contract in both directions
   and every answer, error or not, carries that contract string.
 - **Order of a Breeze-backed route** (`intents`, `authorize`): relay bearer, order configuration ready, body
   validation (a malformed or LIVE intent is answered here, before any session or read), the Breeze session
   (`require_active`), then the pipeline, whose ports charge the relay budget before every Breeze GET. `halt`,
-  `state`, `audit` and `key` need the bearer of a live session (64-10, 64-11) and never read Breeze; `halt` only
-  restricts (body `{}`). All six order routes need a bound session: with none bound they answer 503 `NO_SESSION`,
-  `SESSION_EXPIRED` or `EGRESS_MISMATCH` (see the 64-11 bullet).
+  `state`, `audit`, `key` and `build` need the bearer of a live session (64-10, 64-11, 64-05) and never read Breeze;
+  `halt` only restricts (body `{}`). All seven order routes need a bound session: with none bound they answer 503
+  `NO_SESSION`, `SESSION_EXPIRED` or `EGRESS_MISMATCH` (see the 64-11 and `build` bullets).
 - **Errors.** O6 body: `{contract, error: {code: CATEGORY, reason: o6_code, breeze_status: null, retryable: false,
   retry_after_s: null, fields: null}}`. `code` is the category (`LIMIT_REJECTED`), `reason` the O6 code
   (`capital_cap`). Inherited relay errors (401, 403, 400, 422 validation, 503 `NO_SESSION`) keep their relay shape
   with the orders contract string.
 - **config_invalid.** A missing, symlinked, group- or other-writable or wrongly owned limits or key file, the
-  committed test key, or no usable StateDirectory makes every order route answer 503 `config_invalid` (or the
-  state error) while health and the data routes keep working. One `config_alarm` event is logged at start.
+  committed test key, or no usable StateDirectory makes the six `OrderService` routes (`intents`, `authorize`, `halt`,
+  `state`, `audit`, `key`) answer 503 `config_invalid` (or the state error) while health, the data routes, and
+  `GET /v1/orders/build` keep working. One `config_alarm` event is logged at start.
 - **`GET /v1/orders/state`** adds `alerts_logged`: the number of stop-exit alerts written to `alerts.jsonl` in the
   StateDirectory (below). The other fields are as O2.
 - **`GET /v1/orders/key`** (64-10, D-36; additive under O8, O2 stays as written). Answers exactly
@@ -140,7 +143,7 @@ wins and this file is wrong.
   GET only, no query string. It needs the relay bearer and an active session (any other state answers the usual
   `NO_SESSION`, `SESSION_EXPIRED` or `EGRESS_MISMATCH`, so an unbound token never gets the id). It makes no Breeze
   call, egress check, kill read or budget charge, and writes nothing: no audit entry, state, challenge or counter.
-  A bad key file answers 503 `config_invalid` like every order route. The key is loaded once at start, so a
+  A bad key file answers 503 `config_invalid` like the other `OrderService` routes. The key is loaded once at start, so a
   rotation (replace the file, restart the service) changes the field and the mint check together. The Mac reads it
   once before it writes anything (`OrdersClient.current_key()`, CLI `orders-key`); an older VM answers 404 and the
   Mac treats that as `route_unavailable`, with no fallback to the audit read. The mint check stays the second line.
@@ -157,6 +160,32 @@ wins and this file is wrong.
   `mac_halt`: the Mac's own workspace control stays engaged and the VM keeps the kill flag, the limits guard and the
   latches it has. Re-sending the halt after a login is deferred (DF-64-11-1), to be reassessed before any plan
   enables live forwarding.
+- **`GET /v1/orders/build`** (64-05 Task 2b, OI-9; additive under O8, O2 stays as written). Answers `200` with exact
+  JSON keys `{"contract": "growin-orders/1", "commit": "<40 lowercase hex>", "orders_sha256": {"<posix-relpath>": "<64 lowercase hex>", ...}, "digest": "<64 lowercase hex>"}`
+  and C2 headers carrying `growin-orders/1`. GET only, no query string (any query parameter answers `422 VALIDATION`
+  with `fields: ["unknown"]`). Authorization uses the same live-session gate as `key`: `current_build` calls
+  `session.authorize(token)` and raises `authorization.failure` first, before checking whether the build is stamped or
+  returning the body. With no live session bound (never logged in, revoked, past the IST deadline, egress-suspended, or
+  after a VM restart), it answers `503 NO_SESSION`, `SESSION_EXPIRED` or `EGRESS_MISMATCH`; while a session is bound, a
+  missing, malformed or wrong bearer answers `401 UNAUTHORIZED`. It does not call `require_active`, so it never refreshes
+  egress. It makes no Breeze or other broker call, egress check, metadata kill read, budget charge or `OrderService`
+  config/state read, and writes nothing (no audit entry, state, challenge, alert or counter; request events log route
+  `/v1/orders/build` and `result: "ok"` on `200`, never logging the commit or digest). The build identity is read from
+  disk once at mount (`mount_build_route`, `package_dir` = `gateway_vm/`) and closed over in memory (never recomputed
+  per request and never read from a stamp file claiming file hashes): `commit` is read from `gateway_vm/BUILD_COMMIT`
+  (outside `orders/`, matching `^[0-9a-f]{40}\Z`, expanded only by `git archive` via `.gitattributes` `export-subst`;
+  committed as `$Format:%H$`), `orders_sha256` hashes every file under `gateway_vm/orders/` (excluding `__pycache__`;
+  1 to 64 files, POSIX relative paths matching `^[a-z0-9_][a-z0-9_./-]{0,95}\Z` with no `..` segment), and `digest` is
+  the SHA-256 hex of compact sorted-key ASCII JSON `{"commit": commit, "orders": dict(sorted(orders_sha256.items()))}`.
+  If `BUILD_COMMIT` is missing, unreadable, unexpanded or malformed, or the `orders/` tree is empty, exceeds 64 files,
+  is unreadable or has a disallowed path, it answers `503 ORDERS_UNAVAILABLE` with `reason: "build_unstamped"` (raised
+  directly as `OrderRefusal`, not in `CODE_TABLE`, and logged in request events as `reason: "other"`). Because it does
+  not use `OrderService`, `config_invalid` does not affect it. On the Mac, `OrdersClient.current_build()` (and CLI
+  `orders-build [--files]`) sends one GET with no parameters, never retries, and never falls back to audit or health;
+  it parses strictly (refusing wrong `Content-Type`, non-JSON, duplicate keys, missing/extra/malformed fields,
+  wrong/missing body `contract` as `RelayContractMismatch`, and recomputes `build_digest` as `OrdersBuildInvalid`),
+  mapping `404` to `OrdersBuildRouteUnavailable` (`reason: "route_unavailable"`) and `503 build_unstamped` to
+  `OrdersBuildUnstamped`.
 - **Alert channel.** The external channel is deferred by the operator, so `session_end_check` writes each alert to
   `alerts.jsonl` (append only, mode 0600, fsynced, ISIN and session date and quantity, nothing else). The Mac reads
   the `stop_exit_open` and `alert_failed` entries from the audit and the count from `state`. An unreadable alert
@@ -253,7 +282,8 @@ the same on both sides (lower case), so a Mac refusal and a VM refusal of one or
   `limits_sha256` and the same decision codes, using its own code.
 - **63-03, Swift signer.** Reads `signing_vectors.json`: checks purpose and `key_id` first, shows fields parsed from
   the bytes it signs, signs those exact bytes with the Secure Enclave key (DER output).
-- **63-05, VM routes (this section) and Mac relay client.** The VM half wraps the pipeline in the five routes, binds the
+- **63-05, VM routes (this section) and Mac relay client.** The VM half wraps the pipeline in the five O2 routes
+  (later extended additively with `GET /v1/orders/key` in 64-10 and `GET /v1/orders/build` in 64-05 Task 2b), binds the
   account, quote and bars reads and the alert log. The Mac half sends the Mac's own signature to
   `/v1/orders/authorize` (P-20).
 - **64, preview forwarding.** A new forward decision is a breaking change and ships as `growin-orders/2` (O8).
