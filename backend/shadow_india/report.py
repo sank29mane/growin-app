@@ -13,6 +13,8 @@ from typing import Any, Mapping, Sequence
 
 from costs.intraday_fills import ASSUMPTION_LABELS
 
+from . import reconcile
+
 D06_LABEL = "Mac simulation plus separately tested VM guards"
 OPEN_GAPS = (
     "Mac shadow portfolio separate from broker holdings",
@@ -100,6 +102,7 @@ class ShadowReport:
     research_model: str
     replay_divergence_reasons: tuple[str, ...]
     replay_verdicts: tuple[str, ...]
+    open_cost_schedule_defects: tuple[str, ...] = ()
 
 
 def build_report(records: Sequence[Mapping[str, Any]], *, run_class: str, seq: int, head: str) -> ShadowReport:
@@ -121,6 +124,7 @@ def build_report(records: Sequence[Mapping[str, Any]], *, run_class: str, seq: i
         research_model=RESEARCH_MODEL,
         replay_divergence_reasons=_replay_reasons(records),
         replay_verdicts=_replay_verdicts(records),
+        open_cost_schedule_defects=reconcile.open_cost_schedule_defects(records),
     )
 
 
@@ -227,13 +231,20 @@ def _account(records: Sequence[Mapping[str, Any]]) -> AccountFigures | None:
 
 
 def _signal_replay_status(records: Sequence[Mapping[str, Any]]) -> str:
+    latest = "not_checked"
     for record in records:
         kind = record.get("kind")
+        if kind == "signal_replay":
+            status = record.get("status")
+            if status == "mismatch":
+                return "mismatch"
+            if status == "matched":
+                latest = "matched"
         if kind == "pause" and record.get("event") == SIGNAL_REPLAY_MISMATCH:
             return "mismatch"
         if kind == "replay_defect" and record.get("code") == SIGNAL_REPLAY_MISMATCH:
             return "mismatch"
-    return "not_checked"
+    return latest
 
 
 def _replay_reasons(records: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:

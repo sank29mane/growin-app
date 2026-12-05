@@ -250,6 +250,7 @@ SCHEMAS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     ),
     "mutation_check": ({"qualifying": "bool"}, {"gap": "text", "abort_text": "text", "as_of_date": "date"}),
     "vm_audit": ({"route": "code", "decision": "code"}, {"codes": "codes"}),
+    "signal_replay": ({"as_of_date": "date", "status": "code"}, {"detail": "text"}),
 }
 RECORD_KINDS = frozenset(SCHEMAS)
 # After an abort only these may still be written: a further cause, and the close that prints the witness.

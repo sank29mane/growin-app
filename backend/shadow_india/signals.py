@@ -574,32 +574,73 @@ def evaluate_session(evidence: EvidenceStore, inputs: SignalInputs, *, decision_
             })
         return SignalResult(status=STATUS_NON_EVALUATION_DAY, session=decision_session, as_of=as_of,
                             cadence_index=index, evaluation_due=False, hashes=hashes, recorded=recorder.count)
-    common = dict(session=decision_session, as_of=as_of, hashes=hashes, cadence_index=index, evaluation=True)
-    # 3. reference freshness for S
+    evaluated = _evaluate_core(inputs=inputs, decision_session=decision_session, as_of=as_of, index=index, hashes=hashes)
+    if isinstance(evaluated, tuple):
+        pause_event, pause_code = evaluated
+        return _pause(
+            evidence, pause_event, pause_code,
+            session=decision_session, as_of=as_of, hashes=hashes, cadence_index=index, evaluation=True,
+        )
+    result = evaluated
+    fingerprint = result.evaluation_sha256
+    assert fingerprint is not None
+    # a session already on the record under another evaluation (or under none) is a conflict, never a dedupe
+    if recorder.signal_fingerprints(as_of) - {fingerprint}:
+        return _pause(evidence, "hash_mismatch", CONFLICT_CODE,
+                      session=decision_session, as_of=as_of, hashes=hashes, cadence_index=index, evaluation=True)
+    # 8. one signal record per eligible name, ranked or suppressed, with the nine pins and the evaluation fingerprint
+    for name in result.signals:
+        signal_id = _signal_id(as_of, name.isin)
+        if recorder.has_signal(signal_id):
+            continue
+        detail = [f"surveillance_as_of={as_of.isoformat()}", HOLDOUT_FLAG, f"{EVALUATION_KEY}={fingerprint}"]
+        if name.suppressed is not None:
+            detail.insert(0, f"suppressed={name.suppressed}")
+        else:
+            detail.insert(0, f"rank={name.rank}" if name.rank is not None else "rank=none")
+            detail.insert(1, f"raw={name.raw_score}")
+        if name.buy_blocked:
+            detail.insert(0, "buy_blocked=surveillance")
+        recorder.append("signal", {
+            "signal_id": signal_id, "symbol": name.symbol, "isin": name.isin, "series": name.series,
+            "as_of_date": as_of.isoformat(), **{pin: hashes[pin] for pin in HASH_NAMES}, "reason": _text(*detail),
+            "adjusted_inputs_sha256": result.adjusted_inputs_sha256, "raw_inputs_sha256": result.raw_inputs_sha256,
+        })
+    return replace(result, recorded=recorder.count)
+
+
+def _evaluate_core(
+    *,
+    inputs: SignalInputs,
+    decision_session: date,
+    as_of: date,
+    index: int,
+    hashes: Mapping[str, str],
+) -> SignalResult | tuple[str, str]:
+    """Read-only Phase 62 computation shared by decide and close replay."""
+
+    params = inputs.strategy.params
     try:
         require_reference_freshness(inputs.store, today_ist=decision_session, calendar=inputs.calendar)
     except PilotDataError as error:
-        return _pause(evidence, "freshness_check_failed", error.code, **common)
-    # 4. bars as of S-1, composed with the real decision session
+        return "freshness_check_failed", error.code
     try:
         live: LiveBarsResult = bars_as_of(
             inputs.store, targets=inputs.targets, decision_session=decision_session, as_of=as_of,
             window_start=inputs.window_start, tolerances=inputs.tolerances, workspace="india",
             calendar=inputs.calendar)
     except PilotDataError as error:
-        return _pause(evidence, "stale_data", error.code, **common)
-    # 5. eligibility at S-1 (pilot mode) and the ASM/GSM overlay effective S-1
+        return "stale_data", error.code
     eligibility = inputs.eligibility or AsOfEligibility(inputs.store, inputs.targets, inputs.universe_policy, mode="pilot")
     try:
         snapshot = eligibility.snapshot(as_of)
         blocked_isins, blocked_symbols, overlay_sha = _overlay(inputs.store, as_of)
     except PilotDataError as error:
-        return _pause(evidence, "stale_data", error.code, **common)
+        return "stale_data", error.code
     if snapshot.as_of != as_of:
         raise SignalsError("eligibility_not_for_as_of")
     if not snapshot.eligible:
-        return _pause(evidence, "stale_data", "eligible_universe_empty", **common)
-    # 6. 62's signal code on a view sealed at S (D-32)
+        return "stale_data", "eligible_universe_empty"
     view = decision_dataset_view(live.rows, decision_session)
     table = SignalTable(view, params, events_from_manifest(live), mode=MODE_BASE)
     ctx = DecisionContext(as_of, snapshot.eligible, DecisionView(view, as_of), table)
@@ -608,8 +649,6 @@ def evaluate_session(evidence: EvidenceStore, inputs: SignalInputs, *, decision_
     z = zscores(raw) if entries_possible else {}
     ranked = sorted(z.items(), key=lambda kv: (-kv[1], kv[0]))
     ranks = {anchor: position + 1 for position, (anchor, _) in enumerate(ranked)}
-    # only what the sealed view can read: rows dated before S. The hashes and the name lookup use the same rule, so a
-    # row dated S or later could not move a hash even if 64-08 handed one back.
     visible = [row for row in live.rows if row.trade_date < decision_session]
     latest: dict[str, Any] = {}
     for row in sorted(visible, key=lambda r: r.trade_date):
@@ -630,7 +669,6 @@ def evaluate_session(evidence: EvidenceStore, inputs: SignalInputs, *, decision_
             anchor_isin=anchor, isin=isin, symbol=symbol, series=series, raw_score=score, zscore=z.get(anchor),
             rank=ranks.get(anchor), buy_blocked=blocked,
             suppressed=None if score is not None else _suppression(view, anchor, as_of, params)))
-    # 7. the band for S of the names that could be bought or held (rank within the hold cutoff)
     bands: dict[str, BandObservation] = {}
     try:
         for name in names:
@@ -639,44 +677,91 @@ def evaluate_session(evidence: EvidenceStore, inputs: SignalInputs, *, decision_
                     inputs.store, isin=name.isin, prior_session=as_of, session=decision_session,
                     calendar=inputs.calendar, workspace="india")
         convention = current_band_convention(inputs.store)
-    except PilotDataError as error:  # e.g. band_convention_conflict: no band can be trusted, nothing is recorded
-        return _pause(evidence, "stale_data", error.code, **common)
+    except PilotDataError as error:
+        return "stale_data", error.code
     adjusted_sha = _inputs_hash(visible, adjusted=True)
     raw_sha = _inputs_hash(visible, adjusted=False)
     result = SignalResult(
         status=STATUS_EVALUATED, session=decision_session, as_of=as_of, cadence_index=index, evaluation_due=True,
-        hashes=hashes, signals=tuple(names), eligible=snapshot.eligible, eligibility_sha256=snapshot.result_sha256,
+        hashes=dict(hashes), signals=tuple(names), eligible=snapshot.eligible, eligibility_sha256=snapshot.result_sha256,
         surveillance_as_of=as_of, overlay_blocked=frozenset(
             n.anchor_isin for n in names if n.buy_blocked), overlay_sha256=overlay_sha,
         adjusted_inputs_sha256=adjusted_sha, raw_inputs_sha256=raw_sha, composition_sha256=live.composition_sha256,
         bands=bands, entries_possible=entries_possible)
     fingerprint = _evaluation_fingerprint(result, live, snapshot, blocked_isins, blocked_symbols, convention)
-    # a session already on the record under another evaluation (or under none) is a conflict, never a dedupe
-    if recorder.signal_fingerprints(as_of) - {fingerprint}:
-        return _pause(evidence, "hash_mismatch", CONFLICT_CODE, **common)
-    # 8. one signal record per eligible name, ranked or suppressed, with the nine pins and the evaluation fingerprint
-    for name in names:
-        signal_id = _signal_id(as_of, name.isin)
-        if recorder.has_signal(signal_id):
-            continue
-        detail = [f"surveillance_as_of={as_of.isoformat()}", HOLDOUT_FLAG, f"{EVALUATION_KEY}={fingerprint}"]
-        if name.suppressed is not None:
-            detail.insert(0, f"suppressed={name.suppressed}")
-        else:
-            detail.insert(0, f"rank={name.rank}" if name.rank is not None else "rank=none")
-            detail.insert(1, f"raw={name.raw_score}")
-        if name.buy_blocked:
-            detail.insert(0, "buy_blocked=surveillance")
-        recorder.append("signal", {
-            "signal_id": signal_id, "symbol": name.symbol, "isin": name.isin, "series": name.series,
-            "as_of_date": as_of.isoformat(), **{pin: hashes[pin] for pin in HASH_NAMES}, "reason": _text(*detail),
-            "adjusted_inputs_sha256": adjusted_sha, "raw_inputs_sha256": raw_sha,
-        })
-    return replace(result, evaluation_sha256=fingerprint, recorded=recorder.count)
+    return replace(result, evaluation_sha256=fingerprint)
+
+
+def verify_session_signals(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    manifest: Any,
+    inputs: SignalInputs,
+    decision_session: date,
+) -> tuple[bool, str]:
+    """Read-only close-time check that stored Phase 62 signals and provenance reproduce cleanly."""
+
+    if not getattr(manifest, "holdout_dated_inputs", False):
+        return False, "manifest_not_holdout_dated"
+    try:
+        _require_covered(inputs.calendar, decision_session, inputs.run_start_session)
+        if not _is_session(inputs.calendar, decision_session):
+            return False, "decision_session_not_a_session"
+    except SignalsError as error:
+        return False, str(error)
+    as_of = previous_session(inputs.calendar, decision_session)
+    as_of_iso = as_of.isoformat()
+    stored_signals = [r for r in records if r.get("kind") == "signal" and r.get("as_of_date") == as_of_iso]
+    stored_non_eval = any(
+        r.get("kind") == "non_evaluation_day" and r.get("as_of_date") == as_of_iso for r in records
+    )
+    session_id = f"s-{decision_session:%Y%m%d}"
+    session_intents = [r for r in records if r.get("kind") == "intent" and r.get("session_id") == session_id]
+    if not stored_signals and not stored_non_eval:
+        if session_intents:
+            return False, "signals_missing_for_intents"
+        return True, "no_session_signals"
+    try:
+        hashes = inputs.current_hashes()
+    except PilotDataError as error:
+        return False, f"stale_data:{error.code}"
+    pinned = dict(getattr(manifest, "hashes", {}) or {})
+    differing = tuple(name for name in PIN_NAMES if pinned.get(name) != hashes[name])
+    if differing:
+        return False, "hash_mismatch:" + ",".join(differing)
+    params = inputs.strategy.params
+    index = sessions_before(inputs.calendar, inputs.run_start_session, decision_session)
+    due = evaluation_due(index, params.rebalance_every)
+    if not due:
+        if stored_signals or not stored_non_eval:
+            return False, "cadence_mismatch"
+        return True, "non_evaluation_day"
+    if stored_non_eval:
+        return False, "evaluation_day_recorded_non_eval"
+    evaluated = _evaluate_core(inputs=inputs, decision_session=decision_session, as_of=as_of, index=index, hashes=hashes)
+    if isinstance(evaluated, tuple):
+        return False, f"{evaluated[0]}:{evaluated[1]}"
+    expected_ids = {_signal_id(as_of, name.isin) for name in evaluated.signals}
+    stored_ids = {str(r.get("signal_id") or "") for r in stored_signals}
+    if len(stored_signals) != len(expected_ids) or stored_ids != expected_ids:
+        return False, "signal_ids_mismatch"
+    for row in stored_signals:
+        match = _EVALUATION_RE.search(str(row.get("reason", "")))
+        if match is None or match.group(1) != evaluated.evaluation_sha256:
+            return False, "evaluation_fingerprint_mismatch"
+        if (
+            row.get("adjusted_inputs_sha256") != evaluated.adjusted_inputs_sha256
+            or row.get("raw_inputs_sha256") != evaluated.raw_inputs_sha256
+        ):
+            return False, "signal_inputs_hash_mismatch"
+        if any(row.get(pin) != hashes[pin] for pin in HASH_NAMES):
+            return False, "signal_pins_mismatch"
+    return True, f"matched:{evaluated.evaluation_sha256}"
 
 
 __all__ = [
     "AsOfEligibility", "CONFLICT_CODE", "EVALUATION_KEY", "HASH_NAMES", "HOLDOUT_FLAG", "PIN_NAMES", "SEED_PIN", "NameSignal", "SignalInputs", "SignalResult", "SignalsError", "StrategyConfig",
     "STATUS_EVALUATED", "STATUS_NON_EVALUATION_DAY", "STATUS_PAUSED", "decision_dataset_view", "evaluate_session",
-    "evaluation_due", "held_names_quarantined", "load_strategy_config", "previous_session", "seed_pin", "seed_rows", "sessions_before",
+    "evaluation_due", "held_names_quarantined", "load_strategy_config", "previous_session", "seed_pin", "seed_rows",
+    "sessions_before", "verify_session_signals",
 ]

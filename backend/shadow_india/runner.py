@@ -50,7 +50,7 @@ from brokers.breeze_gateway.orders import (
 )
 from costs import cas_class as _cas_class
 from costs.cas_class import ProcedureEntry
-from costs.core import CostModelError, InputError, Side
+from costs.core import CostModelError, InputError, Side, TradeFill
 from costs.fills import load_fill_scenarios
 from costs.schedule import ScheduleNotEffective, load_schedule_set
 from costs.ticks import InstrumentClass, align_limit, committed_tick_table, resolve_nse_cash_tick
@@ -83,7 +83,7 @@ from .admission import (
     ShadowPreparation,
     VmDecision,
 )
-from .fills_port import CloseAttempt, CloseFill, price_close_fill
+from .fills_port import CloseAttempt, CloseFill, price_close_fill, price_close_group
 from .report import build_report
 from .evidence import GENESIS, IST, EvidenceStore, RunManifest
 from .portfolio import (
@@ -1306,9 +1306,8 @@ class ShadowRunner:
 
     def _record_charge_checks(self, records: Sequence[Mapping[str, Any]]) -> None:
         seen = {str(r.get("intent_id")) for r in records if r.get("kind") == "charge_check"}
-        defects = {str(r.get("code")) for r in records if r.get("kind") == "replay_defect"}
         intents = {str(r.get("intent_id")): r for r in records if r.get("kind") == "intent" and r.get("intent_id")}
-        pause = False
+        pending_fills: list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]] = []
         for record in records:
             if record.get("kind") != "fill_result":
                 continue
@@ -1316,14 +1315,28 @@ class ShadowRunner:
             if not intent_id or intent_id in seen:
                 continue
             seen.add(intent_id)
+            pending_fills.append((intent_id, record, intents.get(intent_id), _recorded_charge_lines(record)))
+        two_sided_groups = self._two_sided_charge_groups(pending_fills)
+        pause = False
+        handled_groups: set[tuple[str, date]] = set()
+        for intent_id, record, intent, lines in pending_fills:
             raw = record.get("charges")
             booked = Decimal(str(raw)) if raw is not None else None
-            lines = _recorded_charge_lines(record)
+            group_key = self._charge_group_key(record, intent) if lines else None
+            if group_key is not None and group_key in two_sided_groups:
+                if group_key in handled_groups:
+                    continue
+                handled_groups.add(group_key)
+                verdict = self._check_two_sided_group(two_sided_groups[group_key], group_key[1])
+                for item_id, _rec, _int, _ln in two_sided_groups[group_key]:
+                    self._append_charge_check(item_id, verdict)
+                pause = pause or verdict.pauses_entries
+                continue
             estimate = None
             failed = False
             if lines:
                 try:
-                    estimate = self._recompute_charges(record, intents.get(intent_id))
+                    estimate = self._recompute_charges(record, intent)
                 except (CostModelError, ScheduleNotEffective, InputError, KeyError):
                     failed = True
             if failed:
@@ -1331,7 +1344,7 @@ class ShadowRunner:
                     "breach", True, False, reconcile.CHARGE_COMPONENTS, reconcile.NOT_VERIFIABLE
                 )
             else:
-                preview = self._preview_lines(record, intents.get(intent_id), lines) if lines else None
+                preview = self._preview_lines(record, intent, lines) if lines else None
                 verdict = reconcile.compare_charges(
                     booked_charges=booked,
                     recorded_lines=lines,
@@ -1339,19 +1352,7 @@ class ShadowRunner:
                     estimate=estimate,
                     tolerance=Decimal("0.01"),
                 )
-            body: dict[str, Any] = {
-                "intent_id": intent_id,
-                "status": verdict.status,
-                "pauses_entries": verdict.pauses_entries,
-                "cost_schedule_defect": verdict.cost_schedule_defect,
-                "not_verifiable": list(verdict.not_verifiable),
-            }
-            if verdict.unverified:
-                body["unverified"] = list(verdict.unverified)
-            self._evidence.append("charge_check", body)
-            if verdict.cost_schedule_defect and "cost_schedule_defect" not in defects:
-                self._evidence.append("replay_defect", {"code": "cost_schedule_defect", "detail": "unresolved"})
-                defects.add("cost_schedule_defect")
+            self._append_charge_check(intent_id, verdict)
             pause = pause or verdict.pauses_entries
         if not pause:
             return
@@ -1360,6 +1361,99 @@ class ShadowRunner:
             return
         policy.raise_event(
             self._evidence, reconcile.CHARGE_BREACH_EVENT, "a charge component differs from the pinned schedule by more than 0.01"
+        )
+
+    def _append_charge_check(self, intent_id: str, verdict: reconcile.ChargeVerdict) -> None:
+        body: dict[str, Any] = {
+            "intent_id": intent_id,
+            "status": verdict.status,
+            "pauses_entries": verdict.pauses_entries,
+            "cost_schedule_defect": verdict.cost_schedule_defect,
+            "not_verifiable": list(verdict.not_verifiable),
+        }
+        if verdict.unverified:
+            body["unverified"] = list(verdict.unverified)
+        self._evidence.append("charge_check", body)
+
+    def _charge_group_key(
+        self, fill: Mapping[str, Any], intent: Mapping[str, Any] | None
+    ) -> tuple[str, date] | None:
+        if intent is None or not intent.get("isin"):
+            return None
+        try:
+            return str(intent["isin"]), _trade_date_of(fill)
+        except InputError:
+            return None
+
+    def _two_sided_charge_groups(
+        self, pending_fills: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]
+    ) -> dict[tuple[str, date], list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]]:
+        by_key: dict[tuple[str, date], list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]] = {}
+        for item in pending_fills:
+            _intent_id, fill, intent, lines = item
+            if not lines:
+                continue
+            key = self._charge_group_key(fill, intent)
+            if key is not None:
+                by_key.setdefault(key, []).append(item)
+        out: dict[tuple[str, date], list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]] = {}
+        for key, group in by_key.items():
+            sides = {str(intent.get("side") or "").upper() for _id, _f, intent, _ln in group if intent is not None}
+            if {"BUY", "SELL"} <= sides:
+                out[key] = group
+        return out
+
+    def _check_two_sided_group(
+        self,
+        group: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]],
+        trade_date: date,
+    ) -> reconcile.ChargeVerdict:
+        try:
+            schedules = getattr(self._ports.fills, "charge_schedules", None)
+            if schedules is None:
+                schedules = load_schedule_set()
+            schedule = schedules.for_date(trade_date)
+            fills: list[TradeFill] = []
+            summed_lines: dict[str, Decimal] = {name: Decimal(0) for name in reconcile.CHARGE_COMPONENTS}
+            total_booked = Decimal(0)
+            has_booked = True
+            for intent_id, fill, intent, lines in group:
+                if intent is None:
+                    raise InputError("priced fill has no intent")
+                fills.append(
+                    TradeFill(
+                        intent_id,
+                        str(intent["isin"]),
+                        schedule.exchange,
+                        Side(str(intent["side"]).upper()),
+                        _whole_shares(fill.get("filled_quantity")),
+                        Decimal(str(fill["price"])),
+                        trade_date,
+                    )
+                )
+                raw = fill.get("charges")
+                if raw is None:
+                    has_booked = False
+                else:
+                    total_booked += Decimal(str(raw))
+                for name in reconcile.CHARGE_COMPONENTS:
+                    val = lines.get(name)
+                    if val is None:
+                        return reconcile.ChargeVerdict(
+                            "unverified", False, False, (name,), reconcile.NOT_VERIFIABLE
+                        )
+                    summed_lines[name] += Decimal(str(val))
+            estimate = price_close_group(fills, schedule)
+        except (CostModelError, ScheduleNotEffective, InputError, KeyError, ArithmeticError):
+            return reconcile.ChargeVerdict(
+                "breach", True, False, reconcile.CHARGE_COMPONENTS, reconcile.NOT_VERIFIABLE
+            )
+        return reconcile.compare_charges(
+            booked_charges=total_booked if has_booked else None,
+            recorded_lines=summed_lines,
+            preview=None,
+            estimate=estimate,
+            tolerance=Decimal("0.01"),
         )
 
     def _recompute_charges(
@@ -1416,27 +1510,36 @@ class ShadowRunner:
         return preview
 
     def _record_signal_replay(self, records: Sequence[Mapping[str, Any]]) -> None:
-        """A supplied replay hook. A divergence pauses entries and leaves an open defect. No hook, no check."""
+        """A supplied replay hook. A divergence pauses entries through POLICY and leaves an open defect."""
 
         port = self._ports.signal_replay
         if port is None:
             return
-        if any(r.get("kind") == "replay_defect" and r.get("code") == "signal_replay_mismatch" for r in records):
+        if any(r.get("kind") == "signal_replay" for r in records) or any(
+            r.get("kind") == "replay_defect" and r.get("code") == "signal_replay_mismatch" for r in records
+        ):
             return
-        matched, _detail = port.verify(records)
+        day = session_date_of(self._evidence.session_id).isoformat()
+        matched, detail = port.verify(records)
         if matched:
+            if detail != "no_session_signals":
+                self._evidence.append(
+                    "signal_replay",
+                    {"as_of_date": day, "status": "matched", "detail": str(detail or "matched")[:500]},
+                )
             return
+        self._evidence.append(
+            "signal_replay",
+            {"as_of_date": day, "status": "mismatch", "detail": str(detail or "mismatch")[:500]},
+        )
         self._evidence.append("replay_defect", {"code": "signal_replay_mismatch", "detail": "unresolved"})
         state = policy.run_state(self._evidence)
         if any(item.event == "signal_replay_mismatch" for item in state.open_pauses):
             return
-        self._evidence.append(
-            "pause",
-            {
-                "event": "signal_replay_mismatch",
-                "scope": policy.SCOPE_ENTRIES,
-                "reason": "close signal replay diverged from the recorded signal evidence",
-            },
+        policy.raise_event(
+            self._evidence,
+            "signal_replay_mismatch",
+            "close signal replay diverged from the recorded signal evidence",
         )
 
     def _record_mutation_check(self, session: date) -> None:

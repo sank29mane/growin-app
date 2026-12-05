@@ -3496,6 +3496,7 @@ def test_recomputed_charge_breach_over_one_paisa_pauses_entries(world):
 
 
 def test_preview_drift_opens_a_cost_defect_without_pausing_entries(world):
+    from shadow_india import reconcile
     from shadow_india.fills_port import component_amounts
 
     estimate = _seed_priced_fill(world)
@@ -3510,12 +3511,14 @@ def test_preview_drift_opens_a_cost_defect_without_pausing_entries(world):
     assert world.runner._ports is world.ports
     world.ports.preview = _Preview()
     world.runner._record_charge_checks(world.evidence.records())
-    defects = [row for row in world.records("replay_defect") if row["code"] == "cost_schedule_defect"]
-    assert len(defects) == 1 and defects[0]["detail"] == "unresolved"
+    assert world.records("replay_defect") == []
     check = world.records("charge_check")[0]
     assert check["cost_schedule_defect"] is True and check["pauses_entries"] is False
+    assert reconcile.open_cost_schedule_defects(world.evidence.records()) == ("priced-1",)
     assert world.records("pause") == []
     assert not policy.run_state(world.evidence).blocks(policy.STEP_ADMIT, isin=ISINS["AAA"])
+    reconcile.log_review(world.evidence, "cost_schedule_defect", "preview drift resolved after fee schedule verification")
+    assert reconcile.open_cost_schedule_defects(world.evidence.records()) == ()
 
 
 def test_signal_replay_mismatch_pauses_entries_and_opens_a_defect(world):
@@ -3526,11 +3529,54 @@ def test_signal_replay_mismatch_pauses_entries_and_opens_a_defect(world):
     assert world.runner._ports is world.ports
     world.ports.signal_replay = _Replay()
     world.runner._record_signal_replay(world.evidence.records())
+    assert [(row["status"], row["detail"]) for row in world.records("signal_replay")] == [("mismatch", "diverged")]
     defects = [row for row in world.records("replay_defect") if row["code"] == "signal_replay_mismatch"]
     pauses = [row for row in world.records("pause") if row["event"] == "signal_replay_mismatch"]
     assert len(defects) == 1 and defects[0]["detail"] == "unresolved"
     assert len(pauses) == 1 and pauses[0]["scope"] == "entries"
     assert policy.run_state(world.evidence).blocks(policy.STEP_ADMIT, isin=ISINS["AAA"])
+
+
+def test_same_day_buy_and_sell_recomputes_group_intraday_charges(world):
+    from costs.core import Side, TradeFill
+    from costs.schedule import load_schedule_set
+    from shadow_india.fills_port import _allocate_group_estimate, price_close_group
+
+    schedule = load_schedule_set().for_date(S)
+    fills = (
+        TradeFill("pair-buy", ISINS["AAA"], schedule.exchange, Side.BUY, 10, Decimal("100.00"), S),
+        TradeFill("pair-sell", ISINS["AAA"], schedule.exchange, Side.SELL, 10, Decimal("100.00"), S),
+    )
+    estimate = price_close_group(fills, schedule)
+    fake_results = (
+        type("R", (), {"intent_id": "pair-buy"})(),
+        type("R", (), {"intent_id": "pair-sell"})(),
+    )
+    allocated = _allocate_group_estimate(
+        estimate,
+        [(fake_results[0], 10, Decimal("100.00"), Side.BUY), (fake_results[1], 10, Decimal("100.00"), Side.SELL)],
+    )
+    for pid, side, res_tuple in (
+        ("pair-buy", "BUY", allocated["pair-buy"]),
+        ("pair-sell", "SELL", allocated["pair-sell"]),
+    ):
+        charges, _sha, comps = res_tuple
+        world.evidence.append("intent", {
+            "intent_id": pid, "signal_id": f"sig-{pid}", "leg": "entry" if side == "BUY" else "exit",
+            "intent_sha256": "ab" * 32, "symbol": "AAA", "side": side, "quantity": "10",
+            "limit_price": "100.00", "isin": ISINS["AAA"], "nse_symbol": "AAA",
+        })
+        body = {
+            "intent_id": pid, "attempt_id": f"att-{pid}", "outcome": "FILLED",
+            "filled_quantity": "10", "price": "100.00", "charges": format(charges, "f"),
+        }
+        for name, amount in comps:
+            body[name] = format(amount, "f")
+        world.evidence.append("fill_result", body)
+    world.runner._record_charge_checks(world.evidence.records())
+    checks = [row for row in world.records("charge_check") if row["intent_id"] in ("pair-buy", "pair-sell")]
+    assert len(checks) == 2
+    assert all(row["status"] == "matched" and row["pauses_entries"] is False for row in checks)
 
 
 def test_verified_not_forwarded_in_the_paged_close_audit_aborts(world):

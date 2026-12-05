@@ -885,6 +885,7 @@ GOOD: dict[str, dict[str, Any]] = {
     },
     "mutation_check": {"qualifying": True},
     "vm_audit": {"route": "intents", "decision": "REFUSED", "codes": ["kill_switch"]},
+    "signal_replay": {"as_of_date": "2026-10-21", "status": "matched", "detail": "matched"},
 }
 
 

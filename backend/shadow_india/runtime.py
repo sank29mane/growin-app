@@ -29,7 +29,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -97,7 +97,14 @@ from .runner import (
     require_open_run_cas_procedure,
     session_id_for,
 )
-from .signals import SignalInputs, SignalsError, StrategyConfig, load_strategy_config, previous_session
+from .signals import (
+    SignalInputs,
+    SignalsError,
+    StrategyConfig,
+    load_strategy_config,
+    previous_session,
+    verify_session_signals,
+)
 
 NO_FORBIDDEN_SOURCE = "forbidden_literals_not_registered"
 PREFLIGHT_ATTR = "shadow_preflight"
@@ -710,6 +717,20 @@ class _RelayPreview:
         return _preview_fields(payload)
 
 
+class _CloseSignalReplay:
+    """Read-only close verification of stored Phase 62 signals and provenance."""
+
+    def __init__(self, manifest: Any, inputs: SignalInputs, session: date) -> None:
+        self._manifest = manifest
+        self._inputs = inputs
+        self._session = session
+
+    def verify(self, records: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+        return verify_session_signals(
+            records, manifest=self._manifest, inputs=self._inputs, decision_session=self._session
+        )
+
+
 def _close_ports(
     pre: Preflight, link: RelayLink, store: PilotDataStore, clock: Callable[[], datetime]
 ) -> tuple[IntradayFillPort, _RelayPreview]:
@@ -774,9 +795,10 @@ def _evidence_from_payload(payload: Any, attempt: CloseAttempt, fetched_at: date
     rows = parsed.get("Success") if isinstance(parsed, dict) else None
     if not isinstance(rows, list):
         return None
-    bars = tuple(bar for bar in (_minute_bar(row) for row in rows) if bar is not None)
-    if not bars:
+    parsed_bars = [_minute_bar(row) for row in rows]
+    if not parsed_bars or any(bar is None for bar in parsed_bars):
         return None
+    bars = tuple(bar for bar in parsed_bars if bar is not None)
     sha = getattr(payload, "sha256", None)
     if not isinstance(sha, str) or len(sha) != 64:
         return None
@@ -882,7 +904,43 @@ def _band_for(
             source="pilot_data.price_bands",
             source_hash=source_hash,
         )
-    return BandUnavailable("fixed_band_has_no_price_bounds")
+    if observed.status == "fixed":
+        if observed.percent is None or observed.percent <= 0:
+            return BandUnavailable("fixed_band_percent_missing")
+        try:
+            prior_rows = [
+                bar for bar in primary_bars_on(store, prior)
+                if bar.isin == attempt.isin and bar.series == attempt.series
+            ]
+        except (PilotDataError, OSError, ValueError):
+            return BandUnavailable("fixed_band_prior_close_unreadable")
+        if len(prior_rows) != 1 or prior_rows[0].close <= 0:
+            return BandUnavailable("fixed_band_prior_close_missing")
+        prev_close = prior_rows[0].close
+        try:
+            resolved = resolve_nse_cash_tick(
+                session_date=attempt.session_date,
+                band_reference_price=prev_close,
+                instrument_class=InstrumentClass.EQUITY,
+                series=attempt.series,
+            )
+        except TickSizeUnavailable:
+            return BandUnavailable("fixed_band_tick_unavailable")
+        tick_val = resolved.tick.value
+        fraction = observed.percent / Decimal(100)
+        lower = ((prev_close * (1 - fraction)) / tick_val).to_integral_value(rounding=ROUND_FLOOR) * tick_val
+        upper = ((prev_close * (1 + fraction)) / tick_val).to_integral_value(rounding=ROUND_CEILING) * tick_val
+        if lower <= 0:
+            return BandUnavailable("band_lower_not_positive")
+        return PriceBand(
+            category="fixed",
+            lower=lower,
+            upper=upper,
+            effective_date=attempt.session_date,
+            source="pilot_data.price_bands",
+            source_hash=source_hash,
+        )
+    return BandUnavailable("band_status_unsupported")
 
 
 def _bhavcopy_day(store: PilotDataStore, attempt: CloseAttempt) -> BhavcopyDay | None:
@@ -976,10 +1034,12 @@ def _build_runner(
         reference = SessionStoreReference(store, pre.members, pre.strategy.params.adv_window)
         if pre.command == "close":
             fills, preview = _close_ports(pre, link, store, clock)
+            signal_replay = _CloseSignalReplay(evidence.manifest, inputs, pre.session)
         else:
-            fills, preview = NoPostSubmissionEvidence(), None
+            fills, preview, signal_replay = NoPostSubmissionEvidence(), None, None
         ports = RunnerPorts(
-            quotes=RelayQuoteSamples(link, clock=clock), reference=reference, fills=fills, preview=preview,
+            quotes=RelayQuoteSamples(link, clock=clock), reference=reference, fills=fills,
+            preview=preview, signal_replay=signal_replay,
         )
         runner = assemble(
             evidence=evidence, ledger=ledger, india_guard=guard, latch=guard.store, instruments=pre.instruments,
