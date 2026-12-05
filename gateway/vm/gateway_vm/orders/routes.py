@@ -232,8 +232,8 @@ def build_order_service(
         tick_reference=tick_reference,
         audit=audit,
         tick_table=settings.tick_table,
-        holidays=holidays,
-        special_sessions=special_sessions,
+        holidays=settings.holidays,
+        special_sessions=settings.special_sessions,
         marks=BarsMarks(
             bars=bars,
             market=market,
@@ -253,6 +253,8 @@ def build_order_service(
         forward=RefusalForward(),
         lock=store.lock(),
         recheck=reads.revalidate,
+        holidays=settings.holidays,
+        special_sessions=settings.special_sessions,
     )
     return OrderService(
         context=context,

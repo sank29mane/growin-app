@@ -168,6 +168,8 @@ class OrderPipeline:
         ids: SecretIds | None = None,
         lock: AbstractContextManager[Any] | None = None,
         recheck: Callable[[], None] | None = None,
+        holidays: frozenset[date] | None = None,
+        special_sessions: frozenset[date] | None = None,
     ) -> None:
         if type(forward) is not RefusalForward:
             raise TypeError("63 forwards nothing: only RefusalForward is accepted")
@@ -185,6 +187,16 @@ class OrderPipeline:
         # Called after the guard's reads and before a success is recorded. It must
         # raise if the authority behind those reads (the Breeze session) is gone.
         self._recheck = recheck
+        # None re-reads the packaged table on each deadline check. An override is
+        # the same calendar build_order_service gave the account snapshot.
+        if holidays is None and special_sessions is None:
+            self._session_holidays: frozenset[date] | None = None
+            self._session_special_sessions: frozenset[date] | None = None
+        else:
+            self._session_holidays = load_holidays() if holidays is None else frozenset(holidays)
+            self._session_special_sessions = (
+                load_special_sessions() if special_sessions is None else frozenset(special_sessions)
+            )
 
     @property
     def key_id(self) -> str:
@@ -247,7 +259,11 @@ class OrderPipeline:
         expires_at) and a monotonic deadline that a wall-clock step cannot move.
         """
         codes: list[str] = []
-        if session and not session_open(to_ist(cur.wall)):  # reads the packaged holiday table
+        if session and not session_open(
+            to_ist(cur.wall),
+            holidays=self._session_holidays,
+            special_sessions=self._session_special_sessions,
+        ):
             codes.append("session_closed")
         if challenge is not None and cur.mono is not None:
             wall_dead = cur.epoch >= challenge.expires_at
@@ -615,6 +631,14 @@ class RuleGuard:
         self._special_sessions = (
             load_special_sessions() if special_sessions is None else frozenset(special_sessions)
         )
+        # None re-reads the packaged table inside session_open. An override is the
+        # calendar the account snapshot was built from, so the two cannot disagree.
+        if holidays is None and special_sessions is None:
+            self._session_holidays: frozenset[date] | None = None
+            self._session_special_sessions: frozenset[date] | None = None
+        else:
+            self._session_holidays = self._holidays
+            self._session_special_sessions = self._special_sessions
 
     def _state(self):
         return self._store.load_or_init(
@@ -670,6 +694,8 @@ class RuleGuard:
                 kill_enabled=kill.enabled,
                 tick_reference=reference,
                 tick_table=self._tick_table,
+                holidays=self._session_holidays,
+                special_sessions=self._session_special_sessions,
             )
             return GuardResult(codes=codes, kill=kill.label, latches=state.latch_names())
 

@@ -461,6 +461,8 @@ def evaluate(
     kill_enabled: bool,
     tick_reference: Decimal | None,
     tick_table: TickTable | None = None,
+    holidays: Iterable[date] | None = None,
+    special_sessions: Iterable[date] | None = None,
 ) -> tuple[str, ...]:
     """Ordered reason codes; empty means every rule passes.
 
@@ -470,6 +472,11 @@ def evaluate(
     the quote's previous close: a stock that crosses Rs 250 mid-month keeps the
     band its month-end price chose. None means the port could not supply it, and
     the answer is ``tick_reference_unavailable`` (fail closed), never a guess.
+
+    ``holidays`` and ``special_sessions`` are the calendar for ``session_open``.
+    None reads the packaged NSE table (an unreadable table closes the session).
+    An order path that was given an override passes that same calendar here, so
+    the session check and the account snapshot cannot disagree.
 
     Precedence: hard blocks (kill, mac_halt, account_mismatch, pilot_ended),
     then stop_open, halt_latch, session_closed, then data and price rules, then
@@ -494,7 +501,7 @@ def evaluate(
         codes.append("stop_open")
     if buy and flags.halt:
         codes.append("halt_latch")
-    if not session_open(now_ist):  # reads the packaged holiday table
+    if not session_open(now_ist, holidays=holidays, special_sessions=special_sessions):
         codes.append("session_closed")
 
     fresh = (

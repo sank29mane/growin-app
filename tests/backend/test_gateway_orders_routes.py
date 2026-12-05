@@ -1010,7 +1010,12 @@ def test_build_order_service_preserves_account_read_failed_refusal_for_uncovered
 
 
 def test_build_order_service_uses_synthetic_future_year_coverage_for_account_snapshot(tmp_path, metadata):
-    """A synthetic 2027 holiday set covers 2027 in BreezeAccount instead of failing account_read_failed."""
+    """A synthetic 2027 holiday set covers 2027 for the account read and for session_open.
+
+    Tuesday 2027-01-05 is not itself a holiday. The packaged table lists 2026 only, so
+    without the override the mint is session_closed. With it, the same calendar admits
+    the order. Reverting the evaluate pass-through restores session_closed.
+    """
     stack = OrderStack(
         tmp_path,
         metadata,
@@ -1023,7 +1028,29 @@ def test_build_order_service_uses_synthetic_future_year_coverage_for_account_sna
     stack.transport.bar_book["TESTCO"][date(2026, 12, 31)] = 99.8
     token = stack.login()
     before = len(stack.transport.requests)
-    # BreezeAccount accepts 2027 coverage and reads the account; limits.evaluate still closes 2027 via packaged table.
+    resp = stack.mint(token)
+    assert resp.status_code == 200, resp.text
+    new_paths = [urlsplit(u).path for _m, u, _h, _b in stack.transport.requests[before:]]
+    assert any(p.endswith("/dematholdings") for p in new_paths)
+    assert stack.transport.order_endpoint_non_get() == []
+    assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+
+def test_an_injected_holiday_closes_a_day_the_packaged_table_leaves_open(tmp_path, metadata):
+    """Wednesday 2026-10-21 10:00 IST is a normal session in the packaged table.
+
+    Listing it on the injected calendar refuses the mint with session_closed.
+    The account read still happens: the refusal is the session rule, not a
+    missing calendar.
+    """
+    stack = OrderStack(
+        tmp_path,
+        metadata,
+        holidays=frozenset({date(2026, 1, 26), date(2026, 10, 21)}),
+        special_sessions=frozenset(),
+    )
+    token = stack.login()
+    before = len(stack.transport.requests)
     assert code_of(stack.mint(token)) == (423, "ORDERS_BLOCKED", "session_closed")
     new_paths = [urlsplit(u).path for _m, u, _h, _b in stack.transport.requests[before:]]
     assert any(p.endswith("/dematholdings") for p in new_paths)
