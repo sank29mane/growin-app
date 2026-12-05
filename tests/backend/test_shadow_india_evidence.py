@@ -866,6 +866,25 @@ GOOD: dict[str, dict[str, Any]] = {
         "mint_limits_sha256": sha("mint"), "intents_compared": 2, "no_intents": False,
     },
     "replay_defect": {"code": "replay_divergence", "detail": "cash_insufficient"},
+    "review_required": {
+        "code": "session_scope_unknown", "rate": "0.3100", "attempts": 100, "inconclusive": 31,
+        "line": "STOP_REVIEW session_scope_unknown 0.31 snapshot_missing=31",
+    },
+    "operator_review": {"code": "no_evidence", "line": "R-14 gap policy and R-15 band reviewed"},
+    "account_snapshot": {
+        "as_of_date": "2026-10-21", "equity": "49990.50", "peak": "50000", "drawdown": "-0.0002",
+        "cash": "49000", "held_capital": "990.50", "reserved_exits": "100",
+    },
+    "close_compare": {
+        "as_of_date": "2026-10-21", "isin": "INE002A01018", "symbol": "RELIANCE",
+        "bhavcopy_close": "100.50", "breeze_close": "100.25",
+    },
+    "charge_check": {
+        "intent_id": "a" * 64, "status": "unverified", "pauses_entries": False, "cost_schedule_defect": False,
+        "unverified": ["brokerage", "stt"], "not_verifiable": ["ipft", "dp", "actual_broker_charges"],
+    },
+    "mutation_check": {"qualifying": True},
+    "vm_audit": {"route": "intents", "decision": "REFUSED", "codes": ["kill_switch"]},
 }
 
 

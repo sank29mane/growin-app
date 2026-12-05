@@ -181,7 +181,7 @@ SCHEMAS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
             "procedure_version": "int", "spec_sha256": "sha", "impl_sha256": "sha",
             "u24_status": "code",
             "icici_snapshot_date": "date", "icici_snapshot_sha256": "sha", "icici_row_sha256": "sha",
-            "volume_ratio": "dec",
+            "volume_ratio": "dec", "breeze_close": "dec",
         },
     ),
     "expiry": ({"intent_id": "id", "reason": "code"}, {"released_quantity": "dec"}),
@@ -225,6 +225,28 @@ SCHEMAS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     ),
     # ``finding_seq`` is the ``seq`` of the ``vm_replay`` record that owes this defect (and the pause above, when it is the replay's).
     "replay_defect": ({"code": "code", "detail": "code"}, {"finding_seq": "int"}),
+    # 64-04 Task 1: the D-30 review gate, the close report's account and mark rows, and the charge and
+    # mutation checks. All of them are written from records the close already holds. None is a broker call.
+    "review_required": (
+        {"code": "code", "rate": "dec", "attempts": "int", "inconclusive": "int", "line": "text"},
+        {"sub_reasons": "text", "detail": "text"},
+    ),
+    "operator_review": ({"code": "code", "line": "text"}, {}),
+    "account_snapshot": (
+        {"as_of_date": "date", "equity": "dec", "peak": "dec", "drawdown": "dec", "cash": "dec",
+         "held_capital": "dec", "reserved_exits": "dec"},
+        {},
+    ),
+    "close_compare": (
+        {"as_of_date": "date", "isin": "isin"},
+        {"bhavcopy_close": "dec", "breeze_close": "dec", "symbol": "symbol"},
+    ),
+    "charge_check": (
+        {"intent_id": "id", "status": "code", "pauses_entries": "bool", "cost_schedule_defect": "bool"},
+        {"unverified": "codes", "not_verifiable": "codes"},
+    ),
+    "mutation_check": ({"qualifying": "bool"}, {"gap": "text", "abort_text": "text", "as_of_date": "date"}),
+    "vm_audit": ({"route": "code", "decision": "code"}, {"codes": "codes"}),
 }
 RECORD_KINDS = frozenset(SCHEMAS)
 # After an abort only these may still be written: a further cause, and the close that prints the witness.

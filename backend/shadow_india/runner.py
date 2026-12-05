@@ -64,7 +64,7 @@ from pilot_data.price_bands import band_for_upcoming_session
 from risk_india.state import LatchStore
 from strategy_india.portfolio import ENTRY_CASH_BUFFER
 
-from . import policy, vm_codes
+from . import policy, reconcile, vm_codes
 from .admission import (
     E_ATTEMPT_INCONCLUSIVE,
     E_INTENT,
@@ -84,6 +84,7 @@ from .admission import (
     VmDecision,
 )
 from .fills_port import CloseAttempt, CloseFill
+from .report import build_report
 from .evidence import GENESIS, IST, EvidenceStore, RunManifest
 from .portfolio import (
     CORPORATE_ACTION_PAUSE,
@@ -572,6 +573,7 @@ class CloseReport:
     attempts: list[tuple[str, str]] = field(default_factory=list)
     released: list[str] = field(default_factory=list)
     witness: Optional[str] = None
+    summary: Optional[str] = None
 
 
 # --- the runner ---------------------------------------------------------------------------------------------------
@@ -631,6 +633,9 @@ class ShadowRunner:
 
     def _refuse_unless_decidable(self, session: date, *, require_cas: bool = True) -> None:
         self._state().require(policy.STEP_READ_ONLY)  # an abort refuses everything, with RunAborted
+        review = reconcile.refusal_for_decide(self._evidence.records())
+        if review is not None:
+            raise DecideRefused(review)
         if self._evidence.manifest.run_class == RUN_CLASS_QUALIFYING:
             raise DecideRefused("run_class_qualifying")
         if self._evidence.session_id != session_id_for(session):
@@ -1194,6 +1199,7 @@ class ShadowRunner:
             else:
                 try:
                     self._close_steps(session, report)
+                    self._record_reconciliation(session)
                 except RunnerAbort:
                     report.outcome = "aborted"
                 except RelayPause:
@@ -1204,6 +1210,11 @@ class ShadowRunner:
         self._evidence.append(
             "session_close", {"outcome": report.outcome, "record_count": len(self._evidence.records())}
         )
+        seq, head = self._evidence.head()
+        built = build_report(
+            self._evidence.records(), run_class=self._evidence.manifest.run_class, seq=seq, head=head
+        )
+        report.summary = built.summary
         report.witness = self._evidence.witness_line()
         return report
 
@@ -1228,6 +1239,99 @@ class ShadowRunner:
         self._finish_recorded_attempts(report, intents)
         report.released = [*report.released, *self._prep.release_inconclusive()]
         self._portfolio.session_end_report(session)
+
+    def _record_reconciliation(self, session: date) -> None:
+        """Account, marks, charges, the mutation reading, and the D-30 monitor. Idempotent. No broker call."""
+
+        records = self._evidence.records()
+        self._record_account_snapshot(session, records)
+        self._record_close_compares(session, records)
+        self._record_charge_checks(records)
+        self._record_mutation_check(session)
+        reconcile.apply_monitor(self._evidence)
+
+    def _record_account_snapshot(self, session: date, records: Sequence[Mapping[str, Any]]) -> None:
+        day = session.isoformat()
+        if any(r.get("kind") == "account_snapshot" and r.get("as_of_date") == day for r in records):
+            return
+        snap = self._portfolio.snapshot()
+        held = sum((holding.cost for holding in snap.holdings), Decimal(0))
+        marks = [r for r in records if r.get("kind") == "mark"]
+        payload = reconcile.account_snapshot_payload(
+            session, self._ledger.simulated_cash_view(), held_capital=held, mark=marks[-1] if marks else None
+        )
+        self._evidence.append("account_snapshot", payload)
+
+    def _record_close_compares(self, session: date, records: Sequence[Mapping[str, Any]]) -> None:
+        snap = self._portfolio.snapshot()
+        if not snap.holdings:
+            return
+        day = session.isoformat()
+        already = {
+            str(r.get("isin"))
+            for r in records
+            if r.get("kind") == "close_compare" and r.get("as_of_date") == day
+        }
+        breeze = _breeze_by_symbol(records)
+        bhav = _reference_closes(self._ports.reference, session, [h.instrument.isin for h in snap.holdings])
+        for holding in snap.holdings:
+            isin = holding.instrument.isin
+            if isin in already:
+                continue
+            body: dict[str, Any] = {"as_of_date": day, "isin": isin, "symbol": holding.instrument.symbol}
+            price = bhav.get(isin)
+            if price is not None:
+                body["bhavcopy_close"] = format(price, "f")
+            broker = breeze.get(holding.instrument.symbol)
+            if broker is not None:
+                body["breeze_close"] = format(broker, "f")
+            self._evidence.append("close_compare", body)
+
+    def _record_charge_checks(self, records: Sequence[Mapping[str, Any]]) -> None:
+        seen = {str(r.get("intent_id")) for r in records if r.get("kind") == "charge_check"}
+        pause = False
+        for record in records:
+            if record.get("kind") != "fill_result":
+                continue
+            intent_id = str(record.get("intent_id") or "")
+            if not intent_id or intent_id in seen:
+                continue
+            seen.add(intent_id)
+            raw = record.get("charges")
+            booked = Decimal(str(raw)) if raw is not None else None
+            verdict = reconcile.compare_charges(booked_charges=booked, preview=None, estimate=None)
+            body: dict[str, Any] = {
+                "intent_id": intent_id,
+                "status": verdict.status,
+                "pauses_entries": verdict.pauses_entries,
+                "cost_schedule_defect": verdict.cost_schedule_defect,
+                "not_verifiable": list(verdict.not_verifiable),
+            }
+            if verdict.unverified:
+                body["unverified"] = list(verdict.unverified)
+            self._evidence.append("charge_check", body)
+            pause = pause or verdict.pauses_entries
+        if not pause:
+            return
+        state = policy.run_state(self._evidence)
+        if any(item.event == reconcile.CHARGE_BREACH_EVENT for item in state.open_pauses):
+            return
+        policy.raise_event(
+            self._evidence, reconcile.CHARGE_BREACH_EVENT, "a charge component differs from the pinned schedule by more than 0.01"
+        )
+
+    def _record_mutation_check(self, session: date) -> None:
+        day = session.isoformat()
+        records = self._evidence.records()
+        if any(r.get("kind") == "mutation_check" and r.get("as_of_date") == day for r in records):
+            return
+        verdict = reconcile.mutation_from_records(records)
+        body: dict[str, Any] = {"qualifying": verdict.qualifying, "as_of_date": day}
+        if verdict.gap:
+            body["gap"] = verdict.gap
+        if verdict.abort_text:
+            body["abort_text"] = verdict.abort_text
+        self._evidence.append("mutation_check", body)
 
     def _close_one_query(self, report: CloseReport, pid: str, record: Mapping[str, Any], submitted_at: str) -> None:
         """The default port: one query, and a fill only when the answer is a complete FILLED."""
@@ -1491,12 +1595,43 @@ def _fill_result_payload(pid: str, attempt_id: str, fill: CloseFill) -> dict[str
     _put(body, "icici_row_sha256", fill.icici_row_sha256)
     if fill.volume_ratio is not None:
         body["volume_ratio"] = format(fill.volume_ratio, "f")
+    if fill.breeze_close is not None:
+        body["breeze_close"] = format(fill.breeze_close, "f")
     return body
 
 
 def _put(body: dict[str, Any], key: str, value: str | None) -> None:
     if isinstance(value, str) and value:
         body[key] = value
+
+
+def _breeze_by_symbol(records: Sequence[Mapping[str, Any]]) -> dict[str, Decimal]:
+    intents = {str(r.get("intent_id")): r for r in records if r.get("kind") == "intent"}
+    found: dict[str, Decimal] = {}
+    for record in records:
+        if record.get("kind") != "fill_result" or record.get("breeze_close") is None:
+            continue
+        intent = intents.get(str(record.get("intent_id")))
+        if intent is None or not intent.get("symbol"):
+            continue
+        found[str(intent["symbol"])] = Decimal(str(record["breeze_close"]))
+    return found
+
+
+def _reference_closes(reference: Any, session: date, isins: Sequence[str]) -> dict[str, Decimal]:
+    """Local bhavcopy closes for held names. A failure leaves the compare without an invented price."""
+
+    try:
+        raw = reference.closes(session, isins)
+    except Exception:
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    prices: dict[str, Decimal] = {}
+    for isin, price in raw.items():
+        if isinstance(price, Decimal) and price.is_finite():
+            prices[str(isin)] = price
+    return prices
 
 
 def _hand_batch_id(session: date, isin: str, quantity: int) -> str:

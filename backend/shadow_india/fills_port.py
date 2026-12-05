@@ -11,7 +11,9 @@ the next session date. A clock outside the pinned window is INCONCLUSIVE and doe
 CAS class comes from ``resolve_broker`` for the exact session date and the manifest procedure
 version. There is no carry-forward and no ``resolve_symbol``. k=1, k=2 and k=3 run in one
 ``simulate_intraday`` call per symbol-day. Only the k=3 filled or partial quantity is marked for
-booking. Charges stay zero until the charge-recompute slice prices them from the pinned schedule.
+booking. The booked charge amount stays the zero placeholder. The reconciliation slice compares a
+recorded component breakdown when one exists, and leaves the placeholder unverified instead of
+inventing a rupee amount.
 """
 
 from __future__ import annotations
@@ -107,6 +109,7 @@ class CloseFill:
     icici_snapshot_sha256: str | None = None
     icici_row_sha256: str | None = None
     volume_ratio: Decimal | None = None
+    breeze_close: Decimal | None = None
 
 
 EvidenceFetcher = Callable[[CloseAttempt], IntradayEvidence | None]
@@ -251,7 +254,8 @@ class IntradayFillPort:
             bhavcopy=self._bhavcopy_for(first, evidence),
         )
         results = simulate_intraday(day, modelled, self._schedule)
-        return tuple(self._from_result(result, rule) for result in results)
+        breeze = _last_bar_close(evidence)
+        return tuple(self._from_result(result, rule, breeze_close=breeze) for result in results)
 
     def _model(self, group: Sequence[CloseAttempt]) -> tuple[IntradayAttempt, ...]:
         schedule_hash = self._schedule.schedule_hash
@@ -303,7 +307,12 @@ class IntradayFillPort:
             scenarios=(),
         )
 
-    def _from_result(self, result: IntradayAttemptResult, window_rule: str | None) -> CloseFill:
+    def _from_result(
+        self,
+        result: IntradayAttemptResult,
+        window_rule: str | None,
+        breeze_close: Decimal | None = None,
+    ) -> CloseFill:
         views = tuple(
             ScenarioView(
                 fill.k_ticks,
@@ -365,7 +374,19 @@ class IntradayFillPort:
             icici_snapshot_sha256=None if icici is None else icici.get("snapshot_sha256"),
             icici_row_sha256=None if icici is None else icici.get("row_sha256"),
             volume_ratio=result.volume_ratio,
+            breeze_close=breeze_close,
         )
+
+
+def _last_bar_close(evidence: IntradayEvidence) -> Decimal | None:
+    """The last Breeze minute close, when the fetch returned bars. Missing stays missing."""
+
+    if not evidence.bars:
+        return None
+    close = evidence.bars[-1].close
+    if isinstance(close, Decimal) and close.is_finite() and close > 0:
+        return close
+    return None
 
 
 def _side(value: str) -> Side:
