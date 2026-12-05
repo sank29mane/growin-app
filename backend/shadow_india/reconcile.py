@@ -29,13 +29,14 @@ _WINDOW = 5
 SESSION_SCOPE_UNKNOWN = "session_scope_unknown"
 _PLUMBING_KINDS = frozenset({"attempt", "fill_result"})
 _CAUSES = ("snapshot", "procedure", "identity")
-_BAND_WORDS = frozenset({
-    "change", "changed", "widen", "widened", "narrow", "narrowed",
-    "adjust", "adjusted", "raise", "raised", "lower", "lowered",
-    "increase", "increased", "increasing", "decrease", "decreased", "decreasing",
-})
+# Stems, so widening, raising, and increases match the same verbs as widen and raise.
+_BAND_STEMS = (
+    "chang", "widen", "narrow", "adjust", "rais", "lower",
+    "increas", "decreas", "expand", "reduc",
+)
 _RESOLUTION_WORDS = frozenset({"resolved", "resolution"})
 _RESOLUTION_NEGATIVES = frozenset({"not", "no", "un", "never", "without"})
+_RESOLUTION_LOOKBACK = 4
 CHARGE_TOLERANCE = Decimal("0.01")
 CHARGE_BREACH_EVENT = "charge_component_breach"
 CHARGE_COMPONENTS = tuple(PREVIEW_ORDER_LINE_MAP)
@@ -406,24 +407,30 @@ def _cleared(records: Sequence[Mapping[str, Any]], required: Mapping[str, Any]) 
 
 
 def _tokens(text: str) -> tuple[str, ...]:
-    return tuple(re.findall(r"[a-z0-9_]+", text))
+    # ``isn't`` becomes ``is not`` before the split, so the contraction is a real negative.
+    normalized = text.replace("n't", " not ").replace("cannot", "can not")
+    return tuple(re.findall(r"[a-z0-9_]+", normalized))
 
 
 def _affirmative_resolution(tokens: Sequence[str]) -> bool:
-    """A whole word ``resolved`` or ``resolution`` that is not negated.
+    """A whole word ``resolved`` or ``resolution`` with no negative in the preceding words.
 
-    ``unresolved`` is one token, so it is not a resolution. ``not resolved`` and ``no resolution``
-    name the opposite and do not clear the stop.
+    ``unresolved`` is one token, so it is not a resolution. ``not been resolved``, ``no clear
+    resolution``, and ``without a resolution`` name the opposite and do not clear the stop.
     """
 
     for index, token in enumerate(tokens):
         if token not in _RESOLUTION_WORDS:
             continue
-        previous = tokens[index - 1] if index else ""
-        if previous in _RESOLUTION_NEGATIVES:
+        start = max(0, index - _RESOLUTION_LOOKBACK)
+        if any(word in _RESOLUTION_NEGATIVES for word in tokens[start:index]):
             continue
         return True
     return False
+
+
+def _moves_volume_band(tokens: set[str]) -> bool:
+    return any(token.startswith(stem) for token in tokens for stem in _BAND_STEMS)
 
 
 def _band_change_for_missing_snapshot(text: str) -> bool:
@@ -434,7 +441,7 @@ def _band_change_for_missing_snapshot(text: str) -> bool:
         or "snapshot missing" in text
     )
     band = "volume band" in text or "volume_band" in text
-    return missing and band and bool(tokens & _BAND_WORDS)
+    return missing and band and _moves_volume_band(tokens)
 
 
 def _component_breaches(

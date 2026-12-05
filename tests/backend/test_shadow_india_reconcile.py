@@ -163,6 +163,15 @@ def test_monitor_cas_stop_needs_cause_specific_review(tmp_path):
         "procedure not resolved",
         "snapshot has no resolution",
         "missing snapshot resolved by increasing the volume band",
+        "procedure has not been resolved",
+        "snapshot not yet resolved",
+        "snapshot has no clear resolution",
+        "snapshot without a resolution",
+        "procedure isn't resolved",
+        "not a resolved snapshot",
+        "missing snapshot resolved by widening the volume band",
+        "missing snapshot resolved by raising the volume band",
+        "the missing snapshot increases the volume band and the snapshot cause is resolved",
     ):
         with pytest.raises(ReviewRefused):
             log_review(store, "session_scope_unknown", line)
