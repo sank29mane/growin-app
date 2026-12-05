@@ -159,6 +159,10 @@ def test_monitor_cas_stop_needs_cause_specific_review(tmp_path):
         "R-15 band",
         "R-14 gap policy and the R-15 band",
         "snapshot cause resolved and the missing snapshot is grounds to widen the volume band",
+        "snapshot unresolved",
+        "procedure not resolved",
+        "snapshot has no resolution",
+        "missing snapshot resolved by increasing the volume band",
     ):
         with pytest.raises(ReviewRefused):
             log_review(store, "session_scope_unknown", line)

@@ -12,6 +12,7 @@ The mutation classifier reads entries it is given. It does not call a VM, a rela
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -28,7 +29,13 @@ _WINDOW = 5
 SESSION_SCOPE_UNKNOWN = "session_scope_unknown"
 _PLUMBING_KINDS = frozenset({"attempt", "fill_result"})
 _CAUSES = ("snapshot", "procedure", "identity")
-_BAND_WORDS = ("change", "changed", "widen", "narrow", "adjust", "raise", "lower")
+_BAND_WORDS = frozenset({
+    "change", "changed", "widen", "widened", "narrow", "narrowed",
+    "adjust", "adjusted", "raise", "raised", "lower", "lowered",
+    "increase", "increased", "increasing", "decrease", "decreased", "decreasing",
+})
+_RESOLUTION_WORDS = frozenset({"resolved", "resolution"})
+_RESOLUTION_NEGATIVES = frozenset({"not", "no", "un", "never", "without"})
 CHARGE_TOLERANCE = Decimal("0.01")
 CHARGE_BREACH_EVENT = "charge_component_breach"
 CHARGE_COMPONENTS = tuple(PREVIEW_ORDER_LINE_MAP)
@@ -191,9 +198,9 @@ def review_accepts(code: str, line: str) -> bool:
     if _band_change_for_missing_snapshot(text):
         return False
     if code == SESSION_SCOPE_UNKNOWN:
-        cause = any(token in text for token in _CAUSES)
-        resolution = "resolved" in text or "resolution" in text
-        return cause and resolution
+        tokens = _tokens(text)
+        cause = any(token in tokens for token in _CAUSES)
+        return cause and _affirmative_resolution(tokens)
     return "r-14" in text and "r-15" in text
 
 
@@ -398,11 +405,36 @@ def _cleared(records: Sequence[Mapping[str, Any]], required: Mapping[str, Any]) 
     return False
 
 
+def _tokens(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"[a-z0-9_]+", text))
+
+
+def _affirmative_resolution(tokens: Sequence[str]) -> bool:
+    """A whole word ``resolved`` or ``resolution`` that is not negated.
+
+    ``unresolved`` is one token, so it is not a resolution. ``not resolved`` and ``no resolution``
+    name the opposite and do not clear the stop.
+    """
+
+    for index, token in enumerate(tokens):
+        if token not in _RESOLUTION_WORDS:
+            continue
+        previous = tokens[index - 1] if index else ""
+        if previous in _RESOLUTION_NEGATIVES:
+            continue
+        return True
+    return False
+
+
 def _band_change_for_missing_snapshot(text: str) -> bool:
-    missing = "snapshot_missing" in text or "missing snapshot" in text or "snapshot missing" in text
+    tokens = set(_tokens(text))
+    missing = (
+        "snapshot_missing" in tokens
+        or "missing snapshot" in text
+        or "snapshot missing" in text
+    )
     band = "volume band" in text or "volume_band" in text
-    change = any(word in text for word in _BAND_WORDS)
-    return missing and band and change
+    return missing and band and bool(tokens & _BAND_WORDS)
 
 
 def _component_breaches(
