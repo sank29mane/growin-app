@@ -178,6 +178,7 @@ def test_orders_check_reports_kill_blocked_and_enabled_without_calling_the_write
     code, payload = run(["orders-check"], orders_client_factory=lambda args: blocked)
     assert code == 0
     assert payload["kill"] == "blocked" and payload["halted"] is True and payload["account_mismatch"] is True
+    assert payload["latches"] == ["halt", "account_mismatch"]
     assert payload["audit_count"] == 1 and payload["latest_seq"] == 7
     assert payload["decisions"] == [{"codes": ["kill_switch"], "decision": "REFUSED", "intent_id": "i-1", "seq": 7}]
     assert blocked.seen == ["orders_state", "audit_all"]
@@ -188,8 +189,45 @@ def test_orders_check_reports_kill_blocked_and_enabled_without_calling_the_write
     code, payload = run(["orders-check", "--after-seq", "4"], orders_client_factory=lambda args: enabled)
     assert code == 0
     assert payload["kill"] == "enabled" and payload["halted"] is False and payload["account_mismatch"] is False
+    assert payload["latches"] == []
     assert payload["latest_seq"] == 5 and payload["decisions"][0]["intent_id"] == "i-2"
     assert enabled.seen == ["orders_state", ("audit", 4)]
+
+
+def test_orders_check_preserves_unreadable_kill_and_non_halt_latches():
+    class StateReader:
+        def __init__(self, state: Any) -> None:
+            self._state = state
+
+        def state(self):
+            return self._state
+
+        def audit_all(self):
+            return ()
+
+    for raw_kill, expected in (("unreadable", "unreadable"), (None, "unknown"), ("BLOCKED", "BLOCKED"), ("", "unknown")):
+        reader = StateReader(type("S", (), {"kill": raw_kill, "latches": ("stop", "ended")})())
+        code, payload = run(["orders-check"], orders_client_factory=lambda _args, r=reader: r)
+        assert code == 0
+        assert payload["kill"] == expected
+        assert payload["halted"] is False and payload["account_mismatch"] is False
+        assert payload["latches"] == ["stop", "ended"]
+
+    mapping_reader = StateReader({"kill": "enabled", "latches": ["halt"]})
+    code, payload = run(["orders-check"], orders_client_factory=lambda _args: mapping_reader)
+    assert code == 0
+    assert payload["kill"] == "enabled" and payload["halted"] is True and payload["latches"] == ["halt"]
+
+    bad_seq, refused = run(["orders-check", "--after-seq", "-1"], orders_client_factory=lambda _args: mapping_reader)
+    assert (bad_seq, refused) == (cli.EXIT_REFUSED, {"refused": "after_seq_invalid"})
+
+
+def test_task3_log_review_refuses_canary_in_code_without_writing(tmp_path):
+    root, _store = make_store(tmp_path)
+    before = (root / RUN / "evidence.jsonl").read_bytes()
+    code, refused = run(["log-review", *base(root), "--code", FORBIDDEN[0], "--line", ACCEPTED])
+    assert (code, refused) == (cli.EXIT_REFUSED, {"refused": "canary_refused"})
+    assert (root / RUN / "evidence.jsonl").read_bytes() == before
 
 
 def test_orders_check_refuses_before_building_a_client_when_literals_are_not_registered():
@@ -205,6 +243,11 @@ def test_verify_witness_accepts_the_chain_and_refuses_a_mismatch_or_a_missing_lo
     code, missing = run(["verify-witness", *base(root), "--log", str(tmp_path / "missing.log")])
     assert (code, missing) == (cli.EXIT_REFUSED, {"refused": "witness_log_unreadable"})
     log = tmp_path / "witness.log"
+    log.write_text("unrelated log line\n", encoding="utf-8")
+    code, empty_refused = run(["verify-witness", *base(root), "--log", str(log)])
+    assert (code, empty_refused) == (cli.EXIT_REFUSED, {"refused": "witness_missing"})
+    assert not (root / RUN / "abort.json").exists()
+
     log.write_text(store.witness_line() + "\n", encoding="utf-8")
     seq, head = store.head()
     code, payload = run(["verify-witness", *base(root), "--log", str(log)])
@@ -214,3 +257,5 @@ def test_verify_witness_accepts_the_chain_and_refuses_a_mismatch_or_a_missing_lo
     log.write_text(f"witness run={RUN} seq={seq} head={'cd' * 32}\n", encoding="utf-8")
     code, refused = run(["verify-witness", *base(root), "--log", str(log)])
     assert code == cli.EXIT_REFUSED and refused["refused"] == "witness_head_not_in_chain"
+    after_abort, aborted_payload = run(["summary", *base(root)])
+    assert (after_abort, aborted_payload) == (cli.EXIT_ABORTED, {"aborted": "witness_head_not_in_chain"})

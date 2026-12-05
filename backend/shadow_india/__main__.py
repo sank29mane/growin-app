@@ -529,31 +529,6 @@ def _monitor(records: Sequence[Mapping[str, Any]]) -> Any:
         return reconcile.summary(records)
 
 
-def _review_cleared(records: Sequence[Mapping[str, Any]], required: Mapping[str, Any]) -> bool:
-    code = str(required.get("code") or "")
-    seq = int(required.get("seq") or 0)
-    for later in records:
-        if later.get("kind") != "operator_review" or int(later.get("seq") or 0) <= seq:
-            continue
-        if str(later.get("code") or "") != code:
-            continue
-        line = later.get("line")
-        if isinstance(line, str) and reconcile.review_accepts(code, line):
-            return True
-    return False
-
-
-def _open_review_codes(records: Sequence[Mapping[str, Any]]) -> list[str]:
-    codes: list[str] = []
-    for record in records:
-        if record.get("kind") != "review_required" or _review_cleared(records, record):
-            continue
-        code = str(record.get("code") or "")
-        if code not in codes:
-            codes.append(code)
-    return codes
-
-
 def _summary_payload(
     args: argparse.Namespace, forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]]
 ) -> dict[str, Any]:
@@ -588,7 +563,7 @@ def _monitor_payload(
         "window_sessions": list(monitor.window_sessions),
         "listed_decide_only": list(monitor.listed_decide_only),
         "stop_lines": list(monitor.stop_lines),
-        "open_review_codes": _open_review_codes(records),
+        "open_review_codes": reconcile.open_review_codes(records),
         "blocked_for_decide": reconcile.refusal_for_decide(records) is not None or state.aborted,
         "codes": _json_ready([asdict(row) for row in monitor.codes]),
     }
@@ -658,20 +633,28 @@ def _orders_view(client: Any, after_seq: int) -> dict[str, Any]:
     state = _vm_state(client)
     entries = tuple(_vm_audit(client, after_seq))
     rows = [_decision_row(entry) for entry in entries]
-    latches = tuple(name for name in (getattr(state, "latches", ()) or ()) if isinstance(name, str))
-    halted = getattr(state, "halted", None)
+    if isinstance(state, Mapping):
+        raw_latches = state.get("latches")
+        halted = state.get("halted")
+        mismatch = state.get("account_mismatch")
+        kill = state.get("kill")
+    else:
+        raw_latches = getattr(state, "latches", None)
+        halted = getattr(state, "halted", None)
+        mismatch = getattr(state, "account_mismatch", None)
+        kill = getattr(state, "kill", None)
+    latches = [name for name in (raw_latches or ()) if isinstance(name, str)]
     if not isinstance(halted, bool):
         halted = "halt" in latches or "mac_halt" in latches
-    mismatch = getattr(state, "account_mismatch", None)
     if not isinstance(mismatch, bool):
         mismatch = "account_mismatch" in latches
-    kill = getattr(state, "kill", None)
-    if kill not in ("blocked", "enabled"):
-        kill = "blocked"
+    if not isinstance(kill, str) or not kill:
+        kill = "unknown"
     return {
         "kill": kill,
         "halted": halted,
         "account_mismatch": mismatch,
+        "latches": latches,
         "audit_count": len(rows),
         "latest_seq": max((row["seq"] for row in rows), default=0),
         "decisions": rows,
