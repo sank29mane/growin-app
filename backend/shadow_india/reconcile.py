@@ -213,6 +213,19 @@ def log_review(store: EvidenceStore, code: str, line: str) -> Mapping[str, Any]:
     return store.append("operator_review", {"code": code, "line": line})
 
 
+def open_review_codes(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Ordered distinct codes whose ``review_required`` record is still open."""
+
+    codes: list[str] = []
+    for record in records:
+        if record.get("kind") != "review_required" or _cleared(records, record):
+            continue
+        code = str(record.get("code") or "")
+        if code not in codes:
+            codes.append(code)
+    return codes
+
+
 def refusal_for_decide(records: Sequence[Mapping[str, Any]]) -> str | None:
     """The decide refusal while any review-required record is still open."""
 
