@@ -1396,3 +1396,56 @@ def test_cli_hand_flatten_and_resume_stay_unblocked_by_cas_pin(env, capsys):
     assert code == 0 and flat["status"] == "done"
     code, res = go(env, capsys, "resume", "--reason", "operator cleared")
     assert code == 0 and len(res["resumed"]) == 1
+
+
+def test_cli_decide_refuses_intent_when_session_icici_master_is_missing_or_stale(tmp_path, seeded, metadata, capsys, monkeypatch):
+    # Only the 2025 D1 snapshot from build_seeded exists; SESSION (2026-10-22) has no ICICI master snapshot.
+    built = build_env(tmp_path, seeded, metadata, seed_session_master=False)
+    built.script.result = evaluated("CANBK", "STEADYCO")
+    monkeypatch.setattr(runner_module, "evaluate_session", built.script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", built.script.held_names_quarantined)
+    opened(built, capsys)
+    code, decided = go(built, capsys, "decide")
+    assert code == 0 and decided["status"] == "done"
+    assert decided["intents"] == []
+    assert decided["skipped"] == [
+        [CANBK_ISIN, "icici_master_missing"],
+        [STEADY_ISIN, "icici_master_missing"],
+    ]
+    assert [r for r in read_records(built.root, RUN) if r["kind"] == "intent"] == []
+    assert built.vm.http.order_calls() == []
+
+
+def test_cli_decide_records_session_icici_nse_symbol_on_intent_evidence(tmp_path, seeded, metadata, capsys, monkeypatch):
+    from datetime import datetime, time
+    import pilot_data_testkit as pd_kit
+    from pilot_data.core import IST as PILOT_IST, SourceDescriptor
+    from pilot_data.security_master import ingest_security_master
+
+    built = build_env(tmp_path, seeded, metadata, seed_session_master=False)
+    built.script.result = evaluated("CANBK", "STEADYCO")
+    monkeypatch.setattr(runner_module, "evaluate_session", built.script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", built.script.held_names_quarantined)
+    rows = [
+        pd_kit.master_row(10794, CANBK_CODE, "EQ", "CANARA BANK", "0.05", "2", CANBK_ISIN, "CANBK_CAS"),
+        pd_kit.master_row(2885, STEADY_CODE, "EQ", "STEADY CO", "0.05", "10", STEADY_ISIN, "STEADY_CAS"),
+    ]
+    desc = SourceDescriptor(
+        source="local_file", kind="security_master", locator="fixture/master",
+        fetched_at=datetime.combine(SESSION, time(9, 0), tzinfo=PILOT_IST).astimezone(built.clock().tzinfo),
+    )
+    with PilotDataStore(built.session_store, workspace="india") as store:
+        ingest_security_master(
+            store, desc, pd_kit.security_master_bytes(rows),
+            snapshot_date=SESSION, snapshot_date_basis="test_fixture",
+        )
+    opened(built, capsys)
+    code, decided = go(built, capsys, "decide")
+    assert code == 0 and decided["status"] == "done"
+    intents = [r for r in read_records(built.root, RUN) if r["kind"] == "intent"]
+    assert [(r["symbol"], r["nse_symbol"]) for r in intents] == [
+        ("CANBK", "CANBK_CAS"),
+        ("STEADYCO", "STEADY_CAS"),
+    ]
+    assert {e["stock_code"] for e in audit(built)} == {CANBK_CODE, STEADY_CODE}
+    assert built.vm.http.order_calls() == [("POST", "/v1/orders/intents")] * 2

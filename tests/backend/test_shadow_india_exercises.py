@@ -139,6 +139,8 @@ def make_exercise(tmp_path, monkeypatch, signer, spy, runner_patches):
     yield make
     for exercise in built:
         exercise.world.ledger.close()
+        if hasattr(exercise.world.inputs.store, "close"):
+            exercise.world.inputs.store.close()
     # standing assertions, run once the test body has finished
     for exercise in built:
         vm = exercise.world.vm

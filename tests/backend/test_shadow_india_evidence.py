@@ -1432,3 +1432,49 @@ def test_a_file_map_of_exactly_64_entries_is_accepted(tmp_path):
     store = make_store(tmp_path)
     files = {f"f{n}.py": sha(str(n)) for n in range(64)}
     assert store.append("vm_build", {**GOOD["vm_build"], "orders_sha256": files})["orders_sha256"] == files
+
+
+def test_intent_nse_symbol_required_with_cas_manifest(tmp_path):
+    from shadow_india.evidence import validate_payload
+
+    # Standalone validator preserves pre-D-34 compatibility by default and enforces when requested.
+    validate_payload("intent", GOOD["intent"])
+    with pytest.raises(EvidenceRefused) as missing_standalone:
+        validate_payload("intent", GOOD["intent"], require_intent_nse_symbol=True)
+    assert missing_standalone.value.code == "missing_field"
+
+    # CAS-pinned manifest requires nse_symbol on intent records and refuses before any write.
+    cas_store = make_store(tmp_path / "cas", holdout_dated_inputs=True, cas_procedure_version=1, forbidden=CANARIES)
+    before = snapshot(cas_store.run_dir)
+    with pytest.raises(EvidenceRefused) as refused:
+        cas_store.append("intent", GOOD["intent"])
+    assert refused.value.code == "missing_field"
+    assert snapshot(cas_store.run_dir) == before
+
+    for bad_symbol, expected in (
+        (None, "bad_field"),
+        ("", "bad_field"),
+        (123, "bad_field"),
+        ("REL IANCE", "bad_field"),
+        ("RELIANCE\n", "bad_field"),
+        (CANARY_TOKEN, "canary_refused"),
+    ):
+        with pytest.raises(EvidenceRefused) as bad:
+            cas_store.append("intent", {**GOOD["intent"], "nse_symbol": bad_symbol}, )
+        assert bad.value.code == expected
+        assert snapshot(cas_store.run_dir) == before
+
+    stored = cas_store.append("intent", {**GOOD["intent"], "nse_symbol": "RELIANCE"})
+    assert stored["nse_symbol"] == "RELIANCE"
+    reopened_cas = reopen(tmp_path / "cas")
+    assert [r["nse_symbol"] for r in reopened_cas.records() if r["kind"] == "intent"] == ["RELIANCE"]
+
+    # Pre-D-34 manifests (cas_procedure_version=None) still allow and read intent records without nse_symbol.
+    legacy_store = make_store(tmp_path / "legacy", holdout_dated_inputs=True)
+    legacy_rec = legacy_store.append("intent", GOOD["intent"])
+    assert "nse_symbol" not in legacy_rec
+    reopened_legacy = reopen(tmp_path / "legacy")
+    assert [r["intent_id"] for r in reopened_legacy.records() if r["kind"] == "intent"] == [GOOD["intent"]["intent_id"]]
+    assert [r["intent_id"] for r in read_records(tmp_path / "legacy", RUN) if r["kind"] == "intent"] == [
+        GOOD["intent"]["intent_id"]
+    ]

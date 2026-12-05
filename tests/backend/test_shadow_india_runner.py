@@ -18,14 +18,15 @@ import json
 import sqlite3
 import threading
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import pytest
 
+import pilot_data_testkit as pd_kit
 import shadow_india.runner as runner_module
 from brokers.breeze_gateway.client import RelayClient
 from brokers.breeze_gateway.errors import NoSession, OrdersUnavailable, RelayError
@@ -33,7 +34,9 @@ from brokers.breeze_gateway.orders import MintMismatch, OrdersClient, VmBuild, b
 from brokers.breeze_gateway.token_store import MemoryTokenStore
 from india_limits_support import india_private_dir, make_evidence, make_guard
 from relay_orders_support import RecordingHttp
-from pilot_data.core import PilotDataError
+from pilot_data import security_master
+from pilot_data.core import PilotDataError, SourceDescriptor
+from pilot_data.store import PilotDataStore
 from risk_india import rules
 from risk_india.state import LatchStore
 from execution.ledger import InvalidTransition
@@ -364,6 +367,8 @@ class World:
         ``overrides`` reach ``build_world`` (a redeployed ``build``, another ``mint_limits``, a later ``session``)."""
 
         self.ledger.close()
+        if hasattr(self.inputs.store, "close"):
+            self.inputs.store.close()
         return build_world(
             self.tmp, self.vm, clock=clock or self.clock, reopen=True, script=self.script, reference=self.reference,
             pins=self.pins, health=self.health, quotes=self.quotes, symbols=tuple(i.symbol for i in self.instruments),
@@ -404,6 +409,38 @@ def no_real_stores(monkeypatch):
     monkeypatch.setattr(runner_module, "previous_session", lambda calendar, session: AS_OF)
 
 
+def default_master_rows(
+    symbols: Sequence[str] = SYMBOLS, *, nse_overrides: Mapping[str, str] | None = None
+) -> list[dict[str, str]]:
+    overrides = nse_overrides or {}
+    return [
+        pd_kit.master_row(
+            1001 + i, s, "EQ", f"{s} CO", "0.05", "10", ISINS[s], overrides.get(s, s)
+        )
+        for i, s in enumerate(symbols)
+    ]
+
+
+def seed_master_snapshot(
+    store_root: Path,
+    snapshot_date: date,
+    rows: Sequence[Mapping[str, str]],
+    *,
+    locator: str | None = None,
+) -> None:
+    desc = SourceDescriptor(
+        source="local_file",
+        kind="security_master",
+        locator=locator or f"fixture/master/{snapshot_date.isoformat()}",
+        fetched_at=datetime.combine(snapshot_date, time(9, 0), tzinfo=IST).astimezone(timezone.utc),
+    )
+    with PilotDataStore(store_root, workspace="india") as store:
+        security_master.ingest_security_master(
+            store, desc, pd_kit.security_master_bytes(rows),
+            snapshot_date=snapshot_date, snapshot_date_basis="test_fixture",
+        )
+
+
 def build_world(
     tmp: Path,
     vm: Vm,
@@ -423,6 +460,8 @@ def build_world(
     build: VmBuild | None = None,
     mint_limits: str | None = None,
     session: date = S,
+    store: Any = None,
+    seed_master: bool = True,
 ) -> World:
     clock = clock or Clock()
     script = script or Script()
@@ -433,13 +472,29 @@ def build_world(
     private = private or india_private_dir(tmp, capital_cap="50000", per_position_cap="17500")
     root = tmp / "evidence"
     sim = tmp / "sim"
+    if store is None:
+        pilot_root = tmp / "pilot_store"
+        with PilotDataStore(pilot_root, workspace="india") as rw:
+            if seed_master:
+                for day in dict.fromkeys((AS_OF, session)):
+                    if security_master.snapshot_on(rw, day) is None:
+                        desc = SourceDescriptor(
+                            source="local_file", kind="security_master",
+                            locator=f"fixture/master/{day.isoformat()}",
+                            fetched_at=datetime.combine(day, time(9, 0), tzinfo=IST).astimezone(timezone.utc),
+                        )
+                        security_master.ingest_security_master(
+                            rw, desc, pd_kit.security_master_bytes(default_master_rows(symbols)),
+                            snapshot_date=day, snapshot_date_basis="test_fixture",
+                        )
+        store = PilotDataStore(pilot_root, workspace="india", read_only=True)
     strategy = SimpleNamespace(
         params=params62(),
         params_sha256=HASHES["params_sha256"], params_version="v1",
         limits=limits62(per_position_cap="17500"), limits_sha256=VECTORS["limits_sha256"],
     )
     inputs = WorldInputs(
-        store=SimpleNamespace(), strategy=strategy, targets=None, universe_policy=None,
+        store=store, strategy=strategy, targets=None, universe_policy=None,
         calendar=SimpleNamespace(), tolerances=None, window_start=WINDOW_START, run_start_session=S,
         dataset_sha256=HASHES["dataset_sha256"], tick_sha256=pins.values["tick"], cost_sha256=pins.values["cost"],
         scenario_sha256=pins.values["scenario"],
@@ -485,6 +540,8 @@ def world(tmp_path, vm, monkeypatch):
         yield built
     finally:
         built.ledger.close()
+        if hasattr(built.inputs.store, "close"):
+            built.inputs.store.close()
     # standing assertions: the VM only ever saw mints, the metadata server only GETs, authorize and halt never ran
     posts = vm.http.order_calls()
     assert {call for call in posts} <= {("POST", "/v1/orders/intents")}
@@ -3095,3 +3152,240 @@ def test_decide_and_close_refuse_revoked_or_changed_cas_procedure_before_side_ef
         assert w5.runner.close(S).outcome == "ok"
     finally:
         w5.ledger.close()
+
+
+def test_decide_uses_exact_ist_session_snapshot_for_icici_nse_symbol_and_ignores_stale_or_next_date(
+    tmp_path, vm, monkeypatch
+):
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    pilot_root = tmp_path / "pilot_store"
+    seed_master_snapshot(
+        pilot_root, AS_OF, default_master_rows(("AAA", "BBB"), nse_overrides={"AAA": "OLDAAA", "BBB": "OLDBBB"})
+    )
+    seed_master_snapshot(
+        pilot_root, S, default_master_rows(("AAA", "BBB"), nse_overrides={"AAA": "SAMEDAY_AAA", "BBB": "SAMEDAY_BBB"})
+    )
+    seed_master_snapshot(
+        pilot_root, S2, default_master_rows(("AAA", "BBB"), nse_overrides={"AAA": "NEXTAAA", "BBB": "NEXTBBB"})
+    )
+
+    latest_calls: list[date] = []
+    snapshot_on_calls: list[date] = []
+    lookup_calls: list[tuple[date, str]] = []
+    real_latest = security_master.latest_snapshot
+    real_snapshot_on = security_master.snapshot_on
+    real_lookup = security_master.lookup_stock_code
+
+    def spy_latest(store, *, on_or_before):
+        latest_calls.append(on_or_before)
+        return real_latest(store, on_or_before=on_or_before)
+
+    def spy_snapshot_on(store, day):
+        snapshot_on_calls.append(day)
+        return real_snapshot_on(store, day)
+
+    def spy_lookup(store, snapshot, stock_code):
+        lookup_calls.append((snapshot.snapshot_date, stock_code))
+        return real_lookup(store, snapshot, stock_code)
+
+    monkeypatch.setattr(
+        runner_module,
+        "security_master",
+        SimpleNamespace(
+            latest_snapshot=spy_latest,
+            snapshot_on=spy_snapshot_on,
+            lookup_stock_code=spy_lookup,
+        ),
+    )
+
+    built = build_world(tmp_path, vm, script=script, seed_master=False)
+    script.result = evaluated("AAA", "BBB")
+    try:
+        report = built.decide(S)
+        assert report.status == "done"
+        assert [stage for _pid, stage in report.intents] == ["vm_decided", "vm_decided"]
+        assert latest_calls == []
+        assert snapshot_on_calls == [S, S]
+        assert lookup_calls == [(S, "AAA"), (S, "BBB")]
+        intents = built.records("intent")
+        assert [(r["symbol"], r["nse_symbol"]) for r in intents] == [
+            ("AAA", "SAMEDAY_AAA"),
+            ("BBB", "SAMEDAY_BBB"),
+        ]
+        assert [r["code"] for r in built.records("vm_decision")] == ["kill_switch", "kill_switch"]
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()
+
+
+@pytest.mark.parametrize("case", ["empty", "stale_only", "next_date_only"])
+def test_decide_refuses_icici_master_missing_for_absent_stale_or_next_date_snapshot(
+    tmp_path, vm, monkeypatch, case
+):
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    pilot_root = tmp_path / "pilot_store"
+    if case == "stale_only":
+        seed_master_snapshot(
+            pilot_root, AS_OF, default_master_rows(("AAA", "BBB"), nse_overrides={"AAA": "OLDAAA", "BBB": "OLDBBB"})
+        )
+    elif case == "next_date_only":
+        seed_master_snapshot(
+            pilot_root, S2, default_master_rows(("AAA", "BBB"), nse_overrides={"AAA": "NEXTAAA", "BBB": "NEXTBBB"})
+        )
+
+    latest_calls: list[date] = []
+    monkeypatch.setattr(
+        runner_module,
+        "security_master",
+        SimpleNamespace(
+            latest_snapshot=lambda store, *, on_or_before: latest_calls.append(on_or_before),
+            snapshot_on=security_master.snapshot_on,
+            lookup_stock_code=security_master.lookup_stock_code,
+        ),
+    )
+
+    built = build_world(tmp_path, vm, script=script, seed_master=False)
+    script.result = evaluated("AAA", "BBB")
+    try:
+        report = built.decide(S)
+        assert report.status == "done"
+        assert report.intents == []
+        assert report.skipped == [
+            (ISINS["AAA"], "icici_master_missing"),
+            (ISINS["BBB"], "icici_master_missing"),
+        ]
+        assert latest_calls == []
+        assert built.records("intent") == []
+        assert built.quotes.asked == []
+        assert built.ledger.list_orders() == []
+        assert built.order_posts() == []
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()
+
+
+def test_decide_refuses_icici_master_missing_when_stock_code_absent_or_inactive_in_session_snapshot(
+    tmp_path, vm, monkeypatch
+):
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    pilot_root = tmp_path / "pilot_store"
+    seed_master_snapshot(pilot_root, AS_OF, default_master_rows(("AAA", "BBB")))
+    # Same-date snapshot has AAA with token=0 (inactive) and BBB active; CCC is missing from the snapshot.
+    s_rows = [
+        pd_kit.master_row(0, "AAA", "EQ", "AAA CO", "0.05", "10", ISINS["AAA"], "AAA_INACTIVE"),
+        pd_kit.master_row(1002, "BBB", "EQ", "BBB CO", "0.05", "10", ISINS["BBB"], "BBB_LIVE"),
+    ]
+    seed_master_snapshot(pilot_root, S, s_rows)
+
+    built = build_world(tmp_path, vm, script=script, seed_master=False)
+    script.result = evaluated("AAA", "BBB", "CCC")
+    try:
+        report = built.decide(S)
+        assert report.status == "done"
+        assert report.skipped == [
+            (ISINS["AAA"], "icici_master_missing"),
+            (ISINS["CCC"], "icici_master_missing"),
+        ]
+        assert [stage for _pid, stage in report.intents] == ["vm_decided"]
+        assert built.quotes.asked == ["BBB"]
+        intents = built.records("intent")
+        assert len(intents) == 1 and intents[0]["symbol"] == "BBB" and intents[0]["nse_symbol"] == "BBB_LIVE"
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()
+
+
+def test_decide_refuses_icici_master_missing_if_snapshot_on_returns_wrong_date_ref(tmp_path, vm, monkeypatch):
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    built = build_world(tmp_path, vm, script=script)
+    script.result = evaluated("AAA")
+    stale_ref = security_master.snapshot_on(built.inputs.store, AS_OF)
+    assert stale_ref is not None and stale_ref.snapshot_date == AS_OF
+    monkeypatch.setattr(
+        runner_module,
+        "security_master",
+        SimpleNamespace(
+            snapshot_on=lambda store, day: stale_ref,
+            lookup_stock_code=security_master.lookup_stock_code,
+        ),
+    )
+    try:
+        report = built.decide(S)
+        assert report.intents == []
+        assert report.skipped == [(ISINS["AAA"], "icici_master_missing")]
+        assert built.records("intent") == [] and built.order_posts() == []
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()
+
+
+def test_exit_and_hand_flatten_use_exact_session_icici_nse_symbol_and_refuse_when_missing(
+    tmp_path, vm, monkeypatch
+):
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    pilot_root = tmp_path / "pilot_store"
+    seed_master_snapshot(pilot_root, AS_OF, default_master_rows(("AAA",)))
+    built = build_world(tmp_path, vm, script=script, seed_master=False)
+    try:
+        own(built, "AAA", 160)
+        premark(built)
+        set_closes(built, AAA="85")  # -15% triggers stop exit obligation
+        script.result = evaluated("BBB", entries=False)
+
+        # Without S snapshot: exit intent is refused icici_master_missing, stop remains open, no sell intent written.
+        refused = built.decide(S)
+        assert (ISINS["AAA"], "icici_master_missing") in refused.skipped
+        assert intents_of(built, "SELL") == []
+        assert ISINS["AAA"] in built.latch.load().open_exits
+
+        # Seed S snapshot with renamed NSE symbol and re-run decide(S): exit intent records resolved nse_symbol.
+        built.inputs.store.close()
+        seed_master_snapshot(pilot_root, S, default_master_rows(("AAA",), nse_overrides={"AAA": "AAA_EXIT_NSE"}))
+        built.inputs = replace(built.inputs, store=PilotDataStore(pilot_root, workspace="india", read_only=True))
+        built.runner._base_inputs = built.inputs
+
+        ok = built.decide(S)
+        assert ok.status == "done"
+        sells = intents_of(built, "SELL")
+        assert len(sells) == 1 and sells[0]["leg"] == "exit" and sells[0]["nse_symbol"] == "AAA_EXIT_NSE"
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()
+
+
+def test_hand_flatten_uses_session_icici_nse_symbol_and_refuses_when_missing(tmp_path, vm, monkeypatch):
+    script = Script()
+    monkeypatch.setattr(runner_module, "evaluate_session", script)
+    monkeypatch.setattr(runner_module, "held_names_quarantined", script.held_names_quarantined)
+    pilot_root = tmp_path / "pilot_store"
+    seed_master_snapshot(pilot_root, AS_OF, default_master_rows(("AAA",)))
+    built = build_world(tmp_path, vm, script=script, seed_master=False)
+    try:
+        own(built, "AAA", 160)
+        missing_flat = built.runner.hand_flatten(S, "operator flattens by hand")
+        assert (ISINS["AAA"], "icici_master_missing") in missing_flat.skipped
+        assert intents_of(built, "SELL") == []
+
+        built.inputs.store.close()
+        seed_master_snapshot(pilot_root, S, default_master_rows(("AAA",), nse_overrides={"AAA": "AAA_FLAT_NSE"}))
+        built.inputs = replace(built.inputs, store=PilotDataStore(pilot_root, workspace="india", read_only=True))
+        built.runner._base_inputs = built.inputs
+        policy.resume(built.evidence, "master imported")
+
+        ok_flat = built.runner.hand_flatten(S, "operator flattens by hand")
+        assert ok_flat.status == "done"
+        sells = intents_of(built, "SELL")
+        assert len(sells) == 1 and sells[0]["nse_symbol"] == "AAA_FLAT_NSE"
+    finally:
+        built.ledger.close()
+        built.inputs.store.close()

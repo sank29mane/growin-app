@@ -16,16 +16,20 @@ import shutil
 import stat
 import zipfile
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
+import pilot_data_testkit as pd_kit
 import test_pilot_data_crosscheck as cc
 from brokers.breeze_gateway.client import UpstreamPayload
 from brokers.breeze_gateway.orders import RelayLink
 from india_limits_support import india_private_dir
+from pilot_data.core import IST as PILOT_IST, SourceDescriptor
+from pilot_data.security_master import ingest_security_master
+from pilot_data.store import PilotDataStore
 from risk_india.state import state_path_for
 from shadow_india import runtime as runtime_module
 from shadow_india.signals import STATUS_EVALUATED, NameSignal, SignalResult
@@ -249,10 +253,30 @@ class Env:
 
 
 def build_env(
-    tmp: Path, seeded: dict[str, Any], metadata: Any, *, calendar_sha: Optional[str] = None, stamped: bool = True
+    tmp: Path,
+    seeded: dict[str, Any],
+    metadata: Any,
+    *,
+    calendar_sha: Optional[str] = None,
+    stamped: bool = True,
+    seed_session_master: bool = True,
 ) -> Env:
     session_store = tmp / "session"
     shutil.copytree(seeded["session"], session_store)
+    if seed_session_master:
+        rows = [
+            pd_kit.master_row(10794, CANBK_CODE, "EQ", "CANARA BANK", "0.05", "2", CANBK_ISIN, CANBK_SYMBOL),
+            pd_kit.master_row(2885, STEADY_CODE, "EQ", "STEADY CO", "0.05", "10", STEADY_ISIN, STEADY_SYMBOL),
+        ]
+        desc = SourceDescriptor(
+            source="local_file", kind="security_master", locator="fixture/master",
+            fetched_at=datetime.combine(SESSION, time(9, 0), tzinfo=PILOT_IST).astimezone(UTC),
+        )
+        with PilotDataStore(session_store, workspace="india") as store:
+            ingest_security_master(
+                store, desc, pd_kit.security_master_bytes(rows),
+                snapshot_date=SESSION, snapshot_date_basis="test_fixture",
+            )
     dataset_copy = tmp / "datasets" / Path(seeded["dataset"]).name  # the directory name is the manifest hash
     shutil.copytree(seeded["dataset"], dataset_copy)
     private = india_private_dir(tmp, capital_cap="50000", per_position_cap="17500")
