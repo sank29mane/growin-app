@@ -1325,3 +1325,35 @@ def test_the_decimal_text_is_one_form_per_number_and_distinct_numbers_stay_disti
     assert {signals._decimal_text(Decimal(text)) for text in ("0", "0.00", "-0", "0E+3")} == {"0"}
     assert signals._decimal_text(Decimal("2.5")) == signals._decimal_text(Decimal("2.50")) == "2.5"
     assert len({signals._decimal_text(Decimal(text)) for text in ("20", "2", "0.2", "5", "10")}) == 5
+
+
+def test_real_verify_session_signals_matches_and_catches_drift(tmp_path, monkeypatch):
+    monkeypatch.setitem(cc.STEADY, D4, ("99", "105", "95", "100"))
+    root = real_world(tmp_path, {"no_future"}, name="verify_replay", extra=fresh_extra)
+    inputs, evidence, first = real_step(tmp_path, root, free=False)
+    assert first.status == signals.STATUS_EVALUATED
+    before = evidence.records()
+    with PilotDataStore(root, workspace="india") as store:
+        live_inputs = replace(inputs, store=store)
+        matched, detail = signals.verify_session_signals(
+            before, manifest=evidence.manifest, inputs=live_inputs, decision_session=WORLD_S
+        )
+        assert matched is True and detail == f"matched:{first.evaluation_sha256}"
+        assert evidence.records() == before
+
+        tampered_hash = [
+            {**r, "adjusted_inputs_sha256": "0" * 64} if r.get("kind") == "signal" else r
+            for r in before
+        ]
+        bad, reason = signals.verify_session_signals(
+            tampered_hash, manifest=evidence.manifest, inputs=live_inputs, decision_session=WORLD_S
+        )
+        assert (bad, reason) == (False, "signal_inputs_hash_mismatch")
+
+        row = kit.bc_row("EQ", "STEADYCO", "STEADY CO", "INTERIM DIVIDEND", ex_date=D4)
+        lb.ingest_pr_zip(store, cc.desc(kind="pr_zip"), lb.pr_zip_on(D2, [row]), trade_date=D2)
+        lb.derive_corporate_actions(store, workspace="india")
+        diverged, why = signals.verify_session_signals(
+            before, manifest=evidence.manifest, inputs=live_inputs, decision_session=WORLD_S
+        )
+    assert diverged is False and "evaluation_fingerprint_mismatch" in why

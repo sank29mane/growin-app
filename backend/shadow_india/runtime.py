@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -41,6 +42,11 @@ from brokers.breeze_gateway.errors import (
     TunnelError,
     UpstreamError,
 )
+from costs.contract_note import PREVIEW_ORDER_LINE_MAP
+from costs.fills import BandUnavailable, PriceBand
+from costs.intraday_fills import BhavcopyDay, IntradayEvidence, MinuteBar, load_intraday_scenarios
+from costs.schedule import load_schedule_set
+from costs.ticks import InstrumentClass, TickSizeUnavailable, resolve_nse_cash_tick
 from brokers.breeze_gateway.india_quote import QuoteUnavailable, RelayQuoteSource, parse_quote
 from brokers.breeze_gateway.orders import OrdersClient, OrdersProtocolError, RelayLink, VmBuild
 from execution.india_guard import IndiaAdmissionGuard, IndiaInstrumentMap, IndiaQuoteEvidence
@@ -52,6 +58,7 @@ from pilot_data.corporate_actions import events_for_symbol
 from pilot_data.dataset import verify_dataset
 from pilot_data.models import CrossCheckTolerances
 from pilot_data.nse_calendar import PinnedCalendar, load_pinned_calendar
+from pilot_data.price_bands import band_for_upcoming_session
 from pilot_data.session_store import SeedReport, load_seed_report
 from pilot_data.store import PilotDataStore
 from pilot_data.targets import TargetMember
@@ -72,6 +79,7 @@ from .admission import (
     simulation_ledger_path,
 )
 from .evidence import EvidenceStore, read_manifest, read_records
+from .fills_port import CloseAttempt, IntradayFillPort
 from .portfolio import Instrument, PortfolioError, ShadowPortfolio
 from .runner import (
     DecideRefused,
@@ -89,7 +97,14 @@ from .runner import (
     require_open_run_cas_procedure,
     session_id_for,
 )
-from .signals import SignalInputs, StrategyConfig, SignalsError, load_strategy_config
+from .signals import (
+    SignalInputs,
+    SignalsError,
+    StrategyConfig,
+    load_strategy_config,
+    previous_session,
+    verify_session_signals,
+)
 
 NO_FORBIDDEN_SOURCE = "forbidden_literals_not_registered"
 PREFLIGHT_ATTR = "shadow_preflight"
@@ -684,6 +699,287 @@ def _link_and_loader(
     return RelayLink(opener), loader, True
 
 
+class _RelayPreview:
+    """Read-only ``preview_order``. A failed read returns nothing. It does not invent a charge."""
+
+    def __init__(self, link: RelayLink) -> None:
+        self._link = link
+
+    def preview(
+        self, *, stock_code: str, action: str, quantity: int, price: Decimal
+    ) -> Mapping[str, Any] | None:
+        try:
+            payload = self._link.client().preview_order(
+                stock_code, action=action, quantity=quantity, price=price, exchange="NSE"
+            )
+        except (RelayError, ValueError, TypeError):
+            return None
+        return _preview_fields(payload)
+
+
+class _CloseSignalReplay:
+    """Read-only close verification of stored Phase 62 signals and provenance."""
+
+    def __init__(self, manifest: Any, inputs: SignalInputs, session: date) -> None:
+        self._manifest = manifest
+        self._inputs = inputs
+        self._session = session
+
+    def verify(self, records: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+        return verify_session_signals(
+            records, manifest=self._manifest, inputs=self._inputs, decision_session=self._session
+        )
+
+
+def _close_ports(
+    pre: Preflight, link: RelayLink, store: PilotDataStore, clock: Callable[[], datetime]
+) -> tuple[IntradayFillPort, _RelayPreview]:
+    """The close fill source. Construction reads pinned files only. Nothing here calls the relay."""
+
+    scenarios = load_intraday_scenarios()
+    schedules = load_schedule_set()
+
+    def fetcher(attempt: CloseAttempt) -> IntradayEvidence | None:
+        return _fetch_intraday(link, clock, attempt)
+
+    def tick_for(attempt: CloseAttempt):
+        try:
+            resolved = resolve_nse_cash_tick(
+                session_date=attempt.session_date,
+                band_reference_price=attempt.limit_price,
+                instrument_class=InstrumentClass.EQUITY,
+                series=attempt.series,
+            )
+        except TickSizeUnavailable:
+            return _unavailable_tick(attempt)
+        return resolved.tick
+
+    fills = IntradayFillPort(
+        schedule=scenarios,
+        clock=clock,
+        fetcher=fetcher,
+        cas_root=pre.session_store_root,
+        tick_for=tick_for,
+        band_for=lambda attempt: _band_for(store, pre.calendar, attempt),
+        bhavcopy_for=lambda attempt, _evidence: _bhavcopy_day(store, attempt),
+        next_session_for=lambda day: _next_session(pre.calendar, day),
+        charge_schedules=schedules,
+    )
+    return fills, _RelayPreview(link)
+
+
+def _unavailable_tick(attempt: CloseAttempt):
+    """A tick the pinned table does not cover. The fill model treats this as no assumed fill."""
+
+    raise TickSizeUnavailable(
+        f"no pinned NSE cash tick for {attempt.series} on {attempt.session_date.isoformat()}"
+    )
+
+
+def _fetch_intraday(
+    link: RelayLink, clock: Callable[[], datetime], attempt: CloseAttempt
+) -> IntradayEvidence | None:
+    try:
+        payload = link.client().intraday_bars(attempt.stock_code, attempt.session_date)
+    except (RelayError, ValueError, TypeError):
+        return None
+    return _evidence_from_payload(payload, attempt, clock())
+
+
+def _evidence_from_payload(payload: Any, attempt: CloseAttempt, fetched_at: datetime) -> IntradayEvidence | None:
+    body = getattr(payload, "body", None)
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    rows = parsed.get("Success") if isinstance(parsed, dict) else None
+    if not isinstance(rows, list):
+        return None
+    parsed_bars = [_minute_bar(row) for row in rows]
+    if not parsed_bars or any(bar is None for bar in parsed_bars):
+        return None
+    bars = tuple(bar for bar in parsed_bars if bar is not None)
+    sha = getattr(payload, "sha256", None)
+    if not isinstance(sha, str) or len(sha) != 64:
+        return None
+    route = getattr(payload, "route", None)
+    if not isinstance(route, str) or not route:
+        route = "/v1/bars/intraday"
+    query = getattr(payload, "query", None)
+    params = tuple((str(key), str(value)) for key, value in query.items()) if isinstance(query, dict) else ()
+    return IntradayEvidence(
+        stock_code=attempt.stock_code,
+        session_date=attempt.session_date,
+        interval="1minute",
+        source_sha256=sha,
+        sha256_verified=True,
+        fetched_at=fetched_at,
+        route=route,
+        request_params=params,
+        empty_flag=bool(getattr(payload, "empty", False)),
+        bars=bars,
+    )
+
+
+def _minute_bar(row: Any) -> MinuteBar | None:
+    if not isinstance(row, dict):
+        return None
+    label = row.get("datetime")
+    if not isinstance(label, str):
+        return None
+    prices = [_decimal_text(row.get(name)) for name in ("open", "high", "low", "close")]
+    if any(price is None for price in prices):
+        return None
+    volume = row.get("volume")
+    if isinstance(volume, str) and volume.isdigit():
+        volume = int(volume)
+    if isinstance(volume, bool) or not isinstance(volume, int):
+        return None
+    open_, high, low, close = prices
+    assert open_ is not None and high is not None and low is not None and close is not None
+    return MinuteBar(label, open_, high, low, close, volume)
+
+
+def _decimal_text(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or isinstance(value, float):
+        return None
+    if isinstance(value, int):
+        return Decimal(value)
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation:
+        return None
+    return parsed if parsed.is_finite() else None
+
+
+def _preview_fields(payload: Any) -> dict[str, str] | None:
+    body = getattr(payload, "body", None)
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    success = parsed.get("Success") if isinstance(parsed, dict) else None
+    if isinstance(success, list):
+        success = success[0] if success else None
+    if not isinstance(success, dict):
+        return None
+    fields: dict[str, str] = {}
+    for name in PREVIEW_ORDER_LINE_MAP:
+        raw = success.get(name)
+        if isinstance(raw, bool) or isinstance(raw, float) or raw is None:
+            continue
+        if isinstance(raw, int):
+            fields[name] = str(raw)
+        elif isinstance(raw, str) and raw:
+            fields[name] = raw
+    return fields or None
+
+
+def _band_for(
+    store: PilotDataStore, calendar: Optional[PinnedCalendar], attempt: CloseAttempt
+) -> PriceBand | BandUnavailable:
+    if calendar is None:
+        return BandUnavailable("calendar_unpinned")
+    try:
+        prior = previous_session(calendar, attempt.session_date)
+        observed = band_for_upcoming_session(
+            store, isin=attempt.isin, prior_session=prior, session=attempt.session_date,
+            calendar=calendar, workspace="india",
+        )
+    except (PilotDataError, SignalsError):
+        return BandUnavailable("band_unavailable")
+    if observed.status == "unknown" or not observed.source_sha256s:
+        return BandUnavailable(observed.reason or "band_unknown")
+    source_hash = observed.source_sha256s[0]
+    if not isinstance(source_hash, str) or len(source_hash) != 64:
+        return BandUnavailable("band_source_unhashed")
+    if observed.status == "no_band":
+        return PriceBand(
+            category="no_band",
+            lower=None,
+            upper=None,
+            effective_date=attempt.session_date,
+            source="pilot_data.price_bands",
+            source_hash=source_hash,
+        )
+    if observed.status == "fixed":
+        if observed.percent is None or observed.percent <= 0:
+            return BandUnavailable("fixed_band_percent_missing")
+        try:
+            prior_rows = [
+                bar for bar in primary_bars_on(store, prior)
+                if bar.isin == attempt.isin and bar.series == attempt.series
+            ]
+        except (PilotDataError, OSError, ValueError):
+            return BandUnavailable("fixed_band_prior_close_unreadable")
+        if len(prior_rows) != 1 or prior_rows[0].close <= 0:
+            return BandUnavailable("fixed_band_prior_close_missing")
+        prev_close = prior_rows[0].close
+        try:
+            resolved = resolve_nse_cash_tick(
+                session_date=attempt.session_date,
+                band_reference_price=prev_close,
+                instrument_class=InstrumentClass.EQUITY,
+                series=attempt.series,
+            )
+        except TickSizeUnavailable:
+            return BandUnavailable("fixed_band_tick_unavailable")
+        tick_val = resolved.tick.value
+        fraction = observed.percent / Decimal(100)
+        lower = ((prev_close * (1 - fraction)) / tick_val).to_integral_value(rounding=ROUND_FLOOR) * tick_val
+        upper = ((prev_close * (1 + fraction)) / tick_val).to_integral_value(rounding=ROUND_CEILING) * tick_val
+        if lower <= 0:
+            return BandUnavailable("band_lower_not_positive")
+        return PriceBand(
+            category="fixed",
+            lower=lower,
+            upper=upper,
+            effective_date=attempt.session_date,
+            source="pilot_data.price_bands",
+            source_hash=source_hash,
+        )
+    return BandUnavailable("band_status_unsupported")
+
+
+def _bhavcopy_day(store: PilotDataStore, attempt: CloseAttempt) -> BhavcopyDay | None:
+    try:
+        rows = [
+            bar for bar in primary_bars_on(store, attempt.session_date)
+            if bar.isin == attempt.isin and bar.series == attempt.series
+        ]
+    except (PilotDataError, OSError, ValueError):
+        return None
+    if len(rows) != 1 or rows[0].high <= 0 or rows[0].low <= 0:
+        return None
+    bar = rows[0]
+    return BhavcopyDay(
+        isin=attempt.isin,
+        series=attempt.series,
+        session_date=attempt.session_date,
+        total_traded_quantity=bar.volume,
+        high=bar.high,
+        low=bar.low,
+    )
+
+
+def _next_session(calendar: Optional[PinnedCalendar], day: date) -> date | None:
+    if calendar is None:
+        return None
+    cursor = day
+    for _ in range(14):
+        cursor = cursor + timedelta(days=1)
+        if not calendar.covers(cursor):
+            return None
+        if calendar.is_special(cursor):
+            return cursor
+        if calendar.is_weekend(cursor) or calendar.is_holiday(cursor):
+            continue
+        return cursor
+    return None
+
+
 def production_runtime(
     args: argparse.Namespace,
     *,
@@ -736,8 +1032,14 @@ def _build_runner(
         )
         identity = VmIdentity(guard.limits_sha256, pre.strategy.params_sha256, pre.runtime.vm_key_id)
         reference = SessionStoreReference(store, pre.members, pre.strategy.params.adv_window)
+        if pre.command == "close":
+            fills, preview = _close_ports(pre, link, store, clock)
+            signal_replay = _CloseSignalReplay(evidence.manifest, inputs, pre.session)
+        else:
+            fills, preview, signal_replay = NoPostSubmissionEvidence(), None, None
         ports = RunnerPorts(
-            quotes=RelayQuoteSamples(link, clock=clock), reference=reference, fills=NoPostSubmissionEvidence()
+            quotes=RelayQuoteSamples(link, clock=clock), reference=reference, fills=fills,
+            preview=preview, signal_replay=signal_replay,
         )
         runner = assemble(
             evidence=evidence, ledger=ledger, india_guard=guard, latch=guard.store, instruments=pre.instruments,

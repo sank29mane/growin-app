@@ -14,7 +14,7 @@ import shutil
 import sqlite3
 import sys
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1449,3 +1449,113 @@ def test_cli_decide_records_session_icici_nse_symbol_on_intent_evidence(tmp_path
     ]
     assert {e["stock_code"] for e in audit(built)} == {CANBK_CODE, STEADY_CODE}
     assert built.vm.http.order_calls() == [("POST", "/v1/orders/intents")] * 2
+
+
+def test_close_wires_the_intraday_fill_port_and_the_morning_clock_stays_offline(env, capsys):
+    from shadow_india.fills_port import IntradayFillPort
+
+    opened(env, capsys)
+    decide = env.factory()(decide_args(env))
+    try:
+        assert isinstance(decide.runner._ports.fills, runner_module.NoPostSubmissionEvidence)
+        assert decide.runner._ports.preview is None
+    finally:
+        decide.shutdown()
+    reads_before, vm_before = len(env.reads.paths), len(env.vm.http.calls)
+    close_args = SimpleNamespace(
+        command="close", root=env.root, run_id=RUN, session=SESSION, private_dir=env.private, forbidden_source=None,
+    )
+    runtime = env.factory()(close_args)
+    try:
+        fills = runtime.runner._ports.fills
+        assert isinstance(fills, IntradayFillPort)
+        assert fills.charge_schedules is not None and runtime.runner._ports.preview is not None
+        assert runtime.runner._ports.signal_replay is not None
+        assert decide.runner._ports.signal_replay is None
+        closed = runtime.runner.close(SESSION)
+        assert closed.outcome == "ok"
+        touched = env.reads.paths[reads_before:] + [path for _method, path in env.vm.http.calls[vm_before:]]
+        assert not [path for path in touched if "preview" in path or "intraday" in path]
+    finally:
+        runtime.shutdown()
+
+
+def test_evidence_from_payload_fails_closed_on_malformed_minute_bar():
+    from pilot_data.core import IST as PILOT_IST
+    from shadow_india.fills_port import CloseAttempt
+
+    attempt = CloseAttempt(
+        intent_id="i-1", symbol="CANBK", nse_symbol="CANBK", side="BUY", quantity=2,
+        limit_price=Decimal("100.00"), submitted_at=datetime(2026, 10, 22, 9, 45, tzinfo=PILOT_IST),
+        isin=CANBK_ISIN, series="EQ", stock_code=CANBK_CODE, session_date=SESSION,
+    )
+    good = {
+        "datetime": "2026-10-22 09:30:00", "open": "100.00", "high": "100.50",
+        "low": "99.50", "close": "100.20", "volume": 500,
+    }
+    bad = {
+        "datetime": "2026-10-22 09:31:00", "open": "not-a-num", "high": "100.50",
+        "low": "99.50", "close": "100.20", "volume": 500,
+    }
+    payload = SimpleNamespace(
+        body=json.dumps({"Success": [good, bad]}), sha256="cd" * 32, route="/v1/bars/intraday",
+    )
+    assert runtime_module._evidence_from_payload(payload, attempt, datetime(2026, 10, 22, 16, 0, tzinfo=PILOT_IST)) is None
+
+
+def test_band_for_resolves_nse_fixed_band_and_close_wires_signal_replay(env, capsys, monkeypatch):
+    from costs.fills import PriceBand
+    from pilot_data.price_bands import BandObservation
+    from pilot_data.nse_calendar import load_pinned_calendar
+    from shadow_india.evidence import IST as SHADOW_IST
+    from shadow_india.fills_port import CloseAttempt
+
+    opened(env, capsys)
+    runtime_cfg = json.loads((env.private / "india" / "shadow_runtime.json").read_text())
+    calendar = load_pinned_calendar(Path(runtime_cfg["calendar_path"]), expected_sha256=runtime_cfg["calendar_sha256"])
+    target_session = runtime_module._next_session(calendar, AS_OF)
+    assert target_session is not None
+    store = PilotDataStore(env.session_store, workspace="india", read_only=True)
+    try:
+        attempt = CloseAttempt(
+            intent_id="i-band", symbol=CANBK_SYMBOL, nse_symbol="CANBK", side="BUY", quantity=2,
+            limit_price=Decimal("100.00"), submitted_at=datetime(2025, 3, 10, 9, 45, tzinfo=SHADOW_IST),
+            isin=CANBK_ISIN, series="EQ", stock_code=CANBK_CODE, session_date=target_session,
+        )
+        prior_bars = [b for b in runtime_module.primary_bars_on(store, AS_OF) if b.isin == CANBK_ISIN and b.series == "EQ"]
+        assert len(prior_bars) == 1
+        monkeypatch.setattr(
+            runtime_module,
+            "band_for_upcoming_session",
+            lambda *_args, **_kwargs: BandObservation(
+                isin=CANBK_ISIN, session=target_session, status="fixed",
+                percent=Decimal("10"), nse_symbol="CANBK", series="EQ",
+                source_kind="list", source_sha256s=("ab" * 32,), reason=None,
+            ),
+        )
+        band = runtime_module._band_for(store, calendar, attempt)
+        assert isinstance(band, PriceBand), band
+        assert band.category == "fixed" and band.lower is not None and band.upper is not None
+        assert band.lower < prior_bars[0].close < band.upper
+    finally:
+        store.close()
+
+    # Verify close production runtime invokes the wired signal_replay hook (not left None as in decide).
+    monkeypatch.setattr(
+        runtime_module,
+        "verify_session_signals",
+        lambda *_args, **_kwargs: (False, "tampered_phase62_signal"),
+    )
+    close_args = SimpleNamespace(
+        command="close", root=env.root, run_id=RUN, session=SESSION, private_dir=env.private, forbidden_source=None,
+    )
+    close_rt = env.factory()(close_args)
+    try:
+        closed = close_rt.runner.close(SESSION)
+        assert closed.outcome == "ok"
+    finally:
+        close_rt.shutdown()
+    replays = [r for r in read_records(env.root, RUN) if r["kind"] == "signal_replay"]
+    assert len(replays) == 1 and replays[0]["status"] == "mismatch" and replays[0]["detail"] == "tampered_phase62_signal"
+    pauses = [r for r in read_records(env.root, RUN) if r["kind"] == "pause" and r["event"] == "signal_replay_mismatch"]
+    assert len(pauses) == 1 and pauses[0]["scope"] == "entries"

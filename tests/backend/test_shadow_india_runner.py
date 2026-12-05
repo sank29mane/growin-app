@@ -3437,3 +3437,178 @@ def test_hand_flatten_uses_session_icici_nse_symbol_and_refuses_when_missing(tmp
     finally:
         built.ledger.close()
         built.inputs.store.close()
+
+
+def _seed_priced_fill(world: World, *, brokerage_delta: Decimal = Decimal("0")):
+    """One booked fill whose components are the pinned contract note, plus an optional brokerage delta."""
+
+    from costs.core import Side
+    from costs.schedule import load_schedule_set
+    from shadow_india.fills_port import component_amounts, price_close_fill
+
+    schedule = load_schedule_set().for_date(S)
+    estimate = price_close_fill(
+        order_id="priced-1",
+        isin=ISINS["AAA"],
+        side=Side.BUY,
+        quantity=2,
+        price=Decimal("100.00"),
+        trade_date=S,
+        schedule=schedule,
+    )
+    components = dict(component_amounts(estimate))
+    components["brokerage"] = components["brokerage"] + brokerage_delta
+    world.evidence.append("intent", {
+        "intent_id": "priced-1",
+        "signal_id": "sig-priced",
+        "leg": "entry",
+        "intent_sha256": "ab" * 32,
+        "symbol": "AAA",
+        "side": "BUY",
+        "quantity": "2",
+        "limit_price": "100.00",
+        "isin": ISINS["AAA"],
+        "nse_symbol": "AAA",
+    })
+    body = {
+        "intent_id": "priced-1",
+        "attempt_id": "att-priced-1",
+        "outcome": "FILLED",
+        "filled_quantity": "2",
+        "price": "100.00",
+        "charges": format(estimate.total, "f"),
+    }
+    for name, amount in components.items():
+        body[name] = format(amount, "f")
+    world.evidence.append("fill_result", body)
+    return estimate
+
+
+def test_recomputed_charge_breach_over_one_paisa_pauses_entries(world):
+    _seed_priced_fill(world, brokerage_delta=Decimal("0.02"))
+    world.runner._record_charge_checks(world.evidence.records())
+    pauses = [row for row in world.records("pause") if row["event"] == "charge_component_breach"]
+    assert len(pauses) == 1 and pauses[0]["scope"] == "entries"
+    check = world.records("charge_check")[0]
+    assert check["status"] == "breach" and check["pauses_entries"] is True
+    assert check["cost_schedule_defect"] is False
+    assert policy.run_state(world.evidence).blocks(policy.STEP_ADMIT, isin=ISINS["AAA"])
+
+
+def test_preview_drift_opens_a_cost_defect_without_pausing_entries(world):
+    from shadow_india import reconcile
+    from shadow_india.fills_port import component_amounts
+
+    estimate = _seed_priced_fill(world)
+    lines = {name: format(amount, "f") for name, amount in component_amounts(estimate)}
+    lines["brokerage"] = format(Decimal(lines["brokerage"]) + Decimal("0.02"), "f")
+
+    class _Preview:
+        def preview(self, *, stock_code: str, action: str, quantity: int, price: Decimal):
+            assert stock_code == "AAA" and action == "buy" and quantity == 2 and price == Decimal("100.00")
+            return lines
+
+    assert world.runner._ports is world.ports
+    world.ports.preview = _Preview()
+    world.runner._record_charge_checks(world.evidence.records())
+    assert world.records("replay_defect") == []
+    check = world.records("charge_check")[0]
+    assert check["cost_schedule_defect"] is True and check["pauses_entries"] is False
+    assert reconcile.open_cost_schedule_defects(world.evidence.records()) == ("priced-1",)
+    assert world.records("pause") == []
+    assert not policy.run_state(world.evidence).blocks(policy.STEP_ADMIT, isin=ISINS["AAA"])
+    reconcile.log_review(world.evidence, "cost_schedule_defect", "preview drift resolved after fee schedule verification")
+    assert reconcile.open_cost_schedule_defects(world.evidence.records()) == ()
+
+
+def test_signal_replay_mismatch_pauses_entries_and_opens_a_defect(world):
+    class _Replay:
+        def verify(self, records):
+            return False, "diverged"
+
+    assert world.runner._ports is world.ports
+    world.ports.signal_replay = _Replay()
+    world.runner._record_signal_replay(world.evidence.records())
+    assert [(row["status"], row["detail"]) for row in world.records("signal_replay")] == [("mismatch", "diverged")]
+    defects = [row for row in world.records("replay_defect") if row["code"] == "signal_replay_mismatch"]
+    pauses = [row for row in world.records("pause") if row["event"] == "signal_replay_mismatch"]
+    assert len(defects) == 1 and defects[0]["detail"] == "unresolved"
+    assert len(pauses) == 1 and pauses[0]["scope"] == "entries"
+    assert policy.run_state(world.evidence).blocks(policy.STEP_ADMIT, isin=ISINS["AAA"])
+
+
+def test_same_day_buy_and_sell_recomputes_group_intraday_charges(world):
+    from costs.core import Side, TradeFill
+    from costs.schedule import load_schedule_set
+    from shadow_india.fills_port import _allocate_group_estimate, price_close_group
+
+    schedule = load_schedule_set().for_date(S)
+    fills = (
+        TradeFill("pair-buy", ISINS["AAA"], schedule.exchange, Side.BUY, 10, Decimal("100.00"), S),
+        TradeFill("pair-sell", ISINS["AAA"], schedule.exchange, Side.SELL, 10, Decimal("100.00"), S),
+    )
+    estimate = price_close_group(fills, schedule)
+    fake_results = (
+        type("R", (), {"intent_id": "pair-buy"})(),
+        type("R", (), {"intent_id": "pair-sell"})(),
+    )
+    allocated = _allocate_group_estimate(
+        estimate,
+        [(fake_results[0], 10, Decimal("100.00"), Side.BUY), (fake_results[1], 10, Decimal("100.00"), Side.SELL)],
+    )
+    for pid, side, res_tuple in (
+        ("pair-buy", "BUY", allocated["pair-buy"]),
+        ("pair-sell", "SELL", allocated["pair-sell"]),
+    ):
+        charges, _sha, comps = res_tuple
+        world.evidence.append("intent", {
+            "intent_id": pid, "signal_id": f"sig-{pid}", "leg": "entry" if side == "BUY" else "exit",
+            "intent_sha256": "ab" * 32, "symbol": "AAA", "side": side, "quantity": "10",
+            "limit_price": "100.00", "isin": ISINS["AAA"], "nse_symbol": "AAA",
+        })
+        body = {
+            "intent_id": pid, "attempt_id": f"att-{pid}", "outcome": "FILLED",
+            "filled_quantity": "10", "price": "100.00", "charges": format(charges, "f"),
+        }
+        for name, amount in comps:
+            body[name] = format(amount, "f")
+        world.evidence.append("fill_result", body)
+    world.runner._record_charge_checks(world.evidence.records())
+    checks = [row for row in world.records("charge_check") if row["intent_id"] in ("pair-buy", "pair-sell")]
+    assert len(checks) == 2
+    assert all(row["status"] == "matched" and row["pauses_entries"] is False for row in checks)
+
+
+def test_verified_not_forwarded_in_the_paged_close_audit_aborts(world):
+    from brokers.breeze_gateway.orders import VmAuditEntry
+    from shadow_india.reconcile import AUTHORIZE_ABORT_TEXT
+    from shadow_india.runner import RunnerAbort
+
+    class _Audit:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def audit_all(self):
+            self.calls += 1
+            base = world.runner._reader._base_seq
+            return [VmAuditEntry(
+                seq=base + 1,
+                entry_sha256="cd" * 32,
+                intent_id=None,
+                intent_sha256=None,
+                decision="VERIFIED_NOT_FORWARDED",
+                codes=(),
+                raw={"route": "intents", "decision": "VERIFIED_NOT_FORWARDED"},
+            )]
+
+    stub = _Audit()
+    world.runner._reader._orders = stub
+    with pytest.raises(RunnerAbort, match="authorize path reached"):
+        world.runner._record_mutation_check(S)
+    check = world.records("mutation_check")[-1]
+    assert check["abort_text"] == AUTHORIZE_ABORT_TEXT and check["qualifying"] is False
+    assert [row["event"] for row in world.records("abort")] == ["vm_challenge_or_success"]
+    assert world.records("vm_audit")[-1]["decision"] == "VERIFIED_NOT_FORWARDED"
+    world.runner._record_mutation_check(S)
+    assert stub.calls == 1
+    assert len(world.records("abort")) == 1

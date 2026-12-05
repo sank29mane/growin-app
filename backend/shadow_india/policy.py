@@ -155,6 +155,8 @@ POLICY: Mapping[str, Rule] = {
     # 64-04: a pinned-schedule charge component differed from the recorded line by more than 0.01.
     # Entries pause. Booking and close do not. Preview drift is a defect record, not this event.
     "charge_component_breach": _pause(SCOPE_ENTRIES),
+    # 64-04 Task 2: close-time signal replay diverged from the recorded signal evidence. Entries pause.
+    "signal_replay_mismatch": _pause(SCOPE_ENTRIES),
     # 64-05 Task 2b: the VM build or the Mac's mint limits changed mid-run (a redeploy, a collar edit), or the D-23 replay
     # found the VM and the Mac disagreeing on an intent. Both stop every step until `resume` with a reason. Clearing
     # `replay_divergence` never changes the D-23 verdict: that reads the stored replay records, not the pause state.

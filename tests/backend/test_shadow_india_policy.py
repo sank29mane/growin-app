@@ -84,7 +84,7 @@ P06_PAUSE_ALL = [
     "relay_egress_mismatch", "relay_budget_unavailable", "relay_budget_exhausted", "relay_contract_mismatch",
     "relay_forbidden_client",
 ]
-ENTRIES_PAUSE = ["divergence_breach", "drawdown_halt", "charge_component_breach"]
+ENTRIES_PAUSE = ["divergence_breach", "drawdown_halt", "charge_component_breach", "signal_replay_mismatch"]
 RUN_END = ["drawdown_flatten_15"]
 REPLAY_PAUSE_ALL = ["vm_build_changed", "replay_divergence"]  # 64-05 Task 2b
 

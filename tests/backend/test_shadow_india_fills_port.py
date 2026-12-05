@@ -28,7 +28,8 @@ from cas_testkit import (
     write_snapshot,
 )
 from costs import cas_class
-from costs.core import IST, InputError, sha256_hex
+from costs.core import IST, InputError, Side, sha256_hex
+from costs.schedule import load_schedule_set
 from costs.fills import PriceBand, TickSize
 from costs.intraday_fills import (
     BhavcopyDay,
@@ -42,7 +43,7 @@ from costs.intraday_fills import (
 from execution.ledger import simulated_booking_id
 from pilot_data import cas_snapshots
 from shadow_india.evidence import RUN_CLASSES, EvidenceStore
-from shadow_india.fills_port import CloseAttempt, IntradayFillPort
+from shadow_india.fills_port import CloseAttempt, IntradayFillPort, component_amounts, price_close_fill
 from test_gateway_orders_routes import MetadataFake
 from test_shadow_india_runner import (
     ISINS,
@@ -667,3 +668,125 @@ def test_offline_exercise_is_a_run_class_and_old_fill_results_still_validate(tmp
         },
     )
     assert store.records()[-1]["outcome"] == "INCONCLUSIVE"
+
+
+def test_price_close_fill_uses_the_pinned_charge_schedule():
+    day = date(2026, 10, 6)
+    schedule = load_schedule_set().for_date(day)
+    estimate = price_close_fill(
+        order_id="intent-1",
+        isin=ISIN_REL,
+        side=Side.BUY,
+        quantity=20,
+        price=Decimal("400.00"),
+        trade_date=day,
+        schedule=schedule,
+    )
+    amounts = dict(component_amounts(estimate))
+    assert set(amounts) == {
+        "brokerage", "exchange_turnover_charges", "sebi_charges", "stt", "stamp_duty", "gst",
+    }
+    assert estimate.total > 0
+    assert estimate.schedule_hash == schedule.schedule_hash
+    assert all(amount >= 0 for amount in amounts.values())
+
+
+def test_close_with_a_charge_schedule_books_the_contract_note(tmp_path, monkeypatch):
+    world = make_world(tmp_path, monkeypatch, icici_days=(D,))
+    world.import_(D)
+    item = attempt(
+        session=D, nse_symbol="RELIANCE", symbol="RELIND", stock_code="RELIND", isin=ISIN_REL,
+        submitted=datetime.combine(D, time(10, 2, 30), tzinfo=IST),
+    )
+    bars = minute_bars(D, item.limit_price, 400)
+    when = datetime.combine(D, time(16, 0), tzinfo=IST)
+    schedules = load_schedule_set()
+
+    def build(*, priced: bool) -> IntradayFillPort:
+        return IntradayFillPort(
+            schedule=SCHEDULE,
+            clock=lambda: when,
+            fetcher=lambda current: evidence_for(current, bars, when),
+            cas_root=world.root,
+            tick_for=lambda _item: tick_of("0.05", D),
+            band_for=lambda _item: band_of(D),
+            bhavcopy_for=bhavcopy_for,
+            next_session_for=lambda _day: D + timedelta(days=1),
+            charge_schedules=schedules if priced else None,
+        )
+
+    plain = build(priced=False).close_attempts([item], procedure_version=1)[0]
+    priced = build(priced=True).close_attempts([item], procedure_version=1)[0]
+    assert plain.book and priced.book
+    assert plain.charges == Decimal("0") and plain.components == ()
+    assert plain.schedule_sha256 == plain.scenario_set_sha256 == SCHEDULE.schedule_hash
+    estimate = price_close_fill(
+        order_id=item.intent_id,
+        isin=item.isin,
+        side=Side.BUY,
+        quantity=int(priced.quantity),
+        price=priced.price,
+        trade_date=item.session_date,
+        schedule=schedules.for_date(item.session_date),
+    )
+    assert priced.charges == estimate.total
+    assert priced.schedule_sha256 == estimate.schedule_hash
+    assert priced.scenario_set_sha256 == SCHEDULE.schedule_hash
+    assert dict(priced.components) == dict(component_amounts(estimate))
+
+
+def test_close_with_same_day_buy_and_sell_uses_intraday_classification(tmp_path, monkeypatch):
+    from costs.core import TradeFill
+    from shadow_india.fills_port import price_close_group
+
+    world = make_world(tmp_path, monkeypatch, icici_days=(D,))
+    world.import_(D)
+    buy = attempt(
+        intent_id="intent-buy", side="BUY", quantity=20, limit="400.00",
+        session=D, nse_symbol="RELIANCE", symbol="RELIND", stock_code="RELIND", isin=ISIN_REL,
+        submitted=datetime.combine(D, time(10, 2, 30), tzinfo=IST),
+    )
+    sell = attempt(
+        intent_id="intent-sell", side="SELL", quantity=20, limit="400.00",
+        session=D, nse_symbol="RELIANCE", symbol="RELIND", stock_code="RELIND", isin=ISIN_REL,
+        submitted=datetime.combine(D, time(10, 3, 0), tzinfo=IST),
+    )
+    bars = [
+        replace(bar, high=bar.high + Decimal("1")) if "11:30" in bar.label else bar
+        for bar in minute_bars(D, buy.limit_price, 50000)
+    ]
+    when = datetime.combine(D, time(16, 0), tzinfo=IST)
+    schedules = load_schedule_set()
+    port = IntradayFillPort(
+        schedule=SCHEDULE,
+        clock=lambda: when,
+        fetcher=lambda current: evidence_for(current, bars, when),
+        cas_root=world.root,
+        tick_for=lambda _item: tick_of("0.05", D),
+        band_for=lambda _item: band_of(D),
+        bhavcopy_for=bhavcopy_for,
+        next_session_for=lambda _day: D + timedelta(days=1),
+        charge_schedules=schedules,
+    )
+    filled_buy, filled_sell = port.close_attempts([buy, sell], procedure_version=1)
+    assert filled_buy.book and filled_sell.book
+    schedule = schedules.for_date(D)
+    expected = price_close_group(
+        (
+            TradeFill(buy.intent_id, buy.isin, schedule.exchange, Side.BUY, int(filled_buy.quantity), filled_buy.price, D),
+            TradeFill(sell.intent_id, sell.isin, schedule.exchange, Side.SELL, int(filled_sell.quantity), filled_sell.price, D),
+        ),
+        schedule,
+    )
+    assert filled_buy.charges + filled_sell.charges == expected.total
+    delivery_only = (
+        price_close_fill(
+            order_id=buy.intent_id, isin=buy.isin, side=Side.BUY, quantity=int(filled_buy.quantity),
+            price=filled_buy.price, trade_date=D, schedule=schedule,
+        ).total
+        + price_close_fill(
+            order_id=sell.intent_id, isin=sell.isin, side=Side.SELL, quantity=int(filled_sell.quantity),
+            price=filled_sell.price, trade_date=D, schedule=schedule,
+        ).total
+    )
+    assert expected.total < delivery_only

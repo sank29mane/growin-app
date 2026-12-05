@@ -15,6 +15,7 @@ from shadow_india.evidence import IST, EvidenceStore
 from shadow_india.policy import run_state
 from shadow_india.reconcile import (
     AUTHORIZE_ABORT_TEXT,
+    COST_SCHEDULE_DEFECT,
     NOT_VERIFIABLE,
     AuditFact,
     ReconciliationError,
@@ -23,6 +24,7 @@ from shadow_india.reconcile import (
     classify_mutation,
     compare_charges,
     log_review,
+    open_cost_schedule_defects,
     refusal_for_decide,
     simulated_cash_amounts,
     summary,
@@ -239,7 +241,7 @@ def test_zero_booked_charges_stay_unverified_and_a_breach_pauses_without_pricing
     estimate = _estimate()
     recorded = _recorded()
     breach = compare_charges(
-        booked_charges=Decimal("2.00"),
+        booked_charges=estimate.total,
         recorded_lines={**recorded, "brokerage": Decimal("1.02")},
         preview=_preview(),
         estimate=estimate,
@@ -247,7 +249,7 @@ def test_zero_booked_charges_stay_unverified_and_a_breach_pauses_without_pricing
     assert breach.status == "breach" and breach.pauses_entries is True and breach.cost_schedule_defect is False
 
     within = compare_charges(
-        booked_charges=Decimal("2.00"),
+        booked_charges=estimate.total,
         recorded_lines={**recorded, "brokerage": Decimal("1.01")},
         preview=_preview(),
         estimate=estimate,
@@ -255,7 +257,7 @@ def test_zero_booked_charges_stay_unverified_and_a_breach_pauses_without_pricing
     assert within.status == "matched" and within.pauses_entries is False
 
     drifted = compare_charges(
-        booked_charges=Decimal("2.00"),
+        booked_charges=estimate.total,
         recorded_lines=recorded,
         preview={**_preview(), "brokerage": "9.00"},
         estimate=estimate,
@@ -263,7 +265,7 @@ def test_zero_booked_charges_stay_unverified_and_a_breach_pauses_without_pricing
     assert drifted.status == "preview_drift" and drifted.pauses_entries is False and drifted.cost_schedule_defect is True
 
     missing = compare_charges(
-        booked_charges=Decimal("2.00"),
+        booked_charges=estimate.total,
         recorded_lines={key: value for key, value in recorded.items() if key != "stt"},
         preview=_preview(),
         estimate=estimate,
@@ -385,3 +387,90 @@ def _recorded() -> dict[str, Decimal]:
 
 def _preview() -> dict[str, str]:
     return {key: format(value, "f") for key, value in _recorded().items()}
+
+
+def test_one_paisa_tolerance_catches_a_two_paisa_component_and_preview_drift():
+    """₹0.02 is a breach at the close's ₹0.01. The preview helper's ₹0.05 default would hide it."""
+
+    estimate = _estimate()
+    recorded = {**_recorded(), "brokerage": Decimal("1.02")}
+    preview = {**_preview(), "brokerage": "1.02"}
+    tight = compare_charges(
+        booked_charges=estimate.total,
+        recorded_lines=recorded,
+        preview=preview,
+        estimate=estimate,
+        tolerance=Decimal("0.01"),
+    )
+    assert tight.pauses_entries is True and tight.cost_schedule_defect is True
+    wide = compare_charges(
+        booked_charges=estimate.total,
+        recorded_lines=recorded,
+        preview=preview,
+        estimate=estimate,
+        tolerance=Decimal("0.05"),
+    )
+    assert wide.pauses_entries is False and wide.cost_schedule_defect is False
+
+
+def test_compare_charges_catches_total_mismatch_and_defects_resolve(tmp_path):
+    estimate = _estimate()
+    recorded = _recorded()
+    total_gap = compare_charges(
+        booked_charges=estimate.total + Decimal("0.02"),
+        recorded_lines=recorded,
+        preview=_preview(),
+        estimate=estimate,
+        tolerance=Decimal("0.01"),
+    )
+    assert total_gap.status == "breach" and total_gap.pauses_entries is True and total_gap.cost_schedule_defect is False
+
+    store = make_store(tmp_path)
+    store.append("charge_check", {
+        "intent_id": "intent-drift-1",
+        "status": "preview_drift",
+        "pauses_entries": False,
+        "cost_schedule_defect": True,
+    })
+    assert open_cost_schedule_defects(store.records()) == ("intent-drift-1",)
+    assert _report(store).open_cost_schedule_defects == ("intent-drift-1",)
+    with pytest.raises(ReviewRefused):
+        log_review(store, COST_SCHEDULE_DEFECT, "cost schedule drift is not resolved yet")
+    log_review(store, COST_SCHEDULE_DEFECT, "preview drift checked and resolved after fee audit")
+    assert open_cost_schedule_defects(store.records()) == ()
+    assert _report(store).open_cost_schedule_defects == ()
+    store.append("signal_replay", {"as_of_date": "2026-10-21", "status": "matched", "detail": "matched"})
+    assert _report(store).signal_replay_status == "matched"
+
+
+def test_report_lists_the_d35_sizing_gap_and_a_signal_replay_mismatch(tmp_path):
+    store = make_store(tmp_path)
+    built = _report(store)
+    assert built.expected_divergences == (
+        "D-35: shadow entries stay at the registered daily model's reference-close size, "
+        "capped at the limit price, and are never larger",
+    )
+    assert built.signal_replay_status == "not_checked"
+    assert built.research_model == "frozen strategy through the registered daily model, labelled research model"
+    assert built.replay_divergence_reasons == () and built.replay_verdicts == ()
+    store.append("vm_replay", {
+        "verdict": "FAIL",
+        "build_commit": "a" * 40,
+        "build_digest": SHA,
+        "limits_sha256": SHA,
+        "mint_limits_sha256": SHA,
+        "intents_compared": 1,
+        "no_intents": False,
+        "divergence_reasons": ["D-35"],
+    })
+    replayed = _report(store)
+    assert replayed.replay_verdicts == ("FAIL",) and replayed.replay_divergence_reasons == ("D-35",)
+    assert replayed.signal_replay_status == "not_checked"
+    store.append("replay_defect", {"code": "signal_replay_mismatch", "detail": "unresolved"})
+    assert _report(store).signal_replay_status == "mismatch"
+    (tmp_path / "paused").mkdir()
+    paused = make_store(tmp_path / "paused", session_id="s-20261022")
+    paused.append("pause", {
+        "event": "signal_replay_mismatch", "scope": "entries", "reason": "close signal replay diverged",
+    })
+    assert _report(paused).signal_replay_status == "mismatch"

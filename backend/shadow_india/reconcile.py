@@ -39,6 +39,7 @@ _RESOLUTION_NEGATIVES = frozenset({"not", "no", "un", "never", "without"})
 _RESOLUTION_LOOKBACK = 4
 CHARGE_TOLERANCE = Decimal("0.01")
 CHARGE_BREACH_EVENT = "charge_component_breach"
+COST_SCHEDULE_DEFECT = "cost_schedule_defect"
 CHARGE_COMPONENTS = tuple(PREVIEW_ORDER_LINE_MAP)
 NOT_VERIFIABLE = ("ipft", "dp", "actual_broker_charges")
 NOT_VERIFIABLE_NOTE = "IPFT, DP, and actual broker charges are not verifiable from a shadow preview"
@@ -202,7 +203,35 @@ def review_accepts(code: str, line: str) -> bool:
         tokens = _tokens(text)
         cause = any(token in tokens for token in _CAUSES)
         return cause and _affirmative_resolution(tokens)
+    if code == COST_SCHEDULE_DEFECT:
+        return _affirmative_resolution(_tokens(text))
     return "r-14" in text and "r-15" in text
+
+
+def open_cost_schedule_defects(records: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """Intent ids with a preview-drift defect not yet cleared by a later operator review."""
+
+    open_intents: list[str] = []
+    for index, record in enumerate(records):
+        if record.get("kind") != "charge_check" or not record.get("cost_schedule_defect"):
+            continue
+        seq = int(record.get("seq") or 0)
+        later_records = [
+            later for later in records[index + 1 :]
+            if seq == 0 or int(later.get("seq") or 0) > seq
+        ]
+        if any(
+            later.get("kind") == "operator_review"
+            and str(later.get("code") or "") == COST_SCHEDULE_DEFECT
+            and isinstance(later.get("line"), str)
+            and review_accepts(COST_SCHEDULE_DEFECT, later["line"])
+            for later in later_records
+        ):
+            continue
+        intent_id = str(record.get("intent_id") or "")
+        if intent_id and intent_id not in open_intents:
+            open_intents.append(intent_id)
+    return tuple(open_intents)
 
 
 def log_review(store: EvidenceStore, code: str, line: str) -> Mapping[str, Any]:
@@ -241,11 +270,18 @@ def compare_charges(
     recorded_lines: Mapping[str, Any] | None = None,
     preview: Mapping[str, Any] | None = None,
     estimate: ContractNoteEstimate | None = None,
+    tolerance: Decimal = CHARGE_TOLERANCE,
 ) -> ChargeVerdict:
-    """Compare recorded components with a supplied preview. Zero booked charges with no lines stay unverified."""
+    """Compare recorded components with a supplied preview. Zero booked charges with no lines stay unverified.
+
+    ``tolerance`` is forwarded to the component row and to ``compare_preview``. The close path passes
+    ``Decimal("0.01")`` explicitly. The preview helper's own default is wider and must not be inherited.
+    """
 
     if booked_charges is not None and type(booked_charges) is not Decimal:
         raise ReconciliationError("charges_must_be_decimal")
+    if type(tolerance) is not Decimal:
+        raise ReconciliationError("tolerance_must_be_decimal")
     lines = recorded_lines or {}
     has_lines = any(lines.get(name) is not None for name in CHARGE_COMPONENTS)
     if not has_lines:
@@ -254,11 +290,12 @@ def compare_charges(
     if estimate is None:
         missing = tuple(name for name in CHARGE_COMPONENTS if lines.get(name) is None)
         return ChargeVerdict("unverified", False, False, missing or CHARGE_COMPONENTS, NOT_VERIFIABLE)
-    breaches, missing = _component_breaches(lines, estimate)
+    total_breach = booked_charges is not None and abs(booked_charges - estimate.total) > tolerance
+    breaches, missing = _component_breaches(lines, estimate, tolerance)
     defect = False
     if preview is not None:
-        defect = not compare_preview(preview, estimate, tolerance=CHARGE_TOLERANCE).passed
-    if breaches:
+        defect = not compare_preview(preview, estimate, tolerance=tolerance).passed
+    if breaches or total_breach:
         return ChargeVerdict("breach", True, defect, missing, NOT_VERIFIABLE)
     if defect:
         return ChargeVerdict("preview_drift", False, True, missing, NOT_VERIFIABLE)
@@ -458,7 +495,7 @@ def _band_change_for_missing_snapshot(text: str) -> bool:
 
 
 def _component_breaches(
-    recorded: Mapping[str, Any], estimate: ContractNoteEstimate
+    recorded: Mapping[str, Any], estimate: ContractNoteEstimate, tolerance: Decimal
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     model = {line.name: line.amount for line in estimate.lines}
     breaches: list[str] = []
@@ -473,7 +510,7 @@ def _component_breaches(
         if modelled is None:
             missing.append(field)
             continue
-        if abs(amount - modelled) > CHARGE_TOLERANCE:
+        if abs(amount - modelled) > tolerance:
             breaches.append(field)
     return tuple(breaches), tuple(missing)
 

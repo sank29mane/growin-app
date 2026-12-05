@@ -50,9 +50,9 @@ from brokers.breeze_gateway.orders import (
 )
 from costs import cas_class as _cas_class
 from costs.cas_class import ProcedureEntry
-from costs.core import InputError, Side
+from costs.core import CostModelError, InputError, Side, TradeFill
 from costs.fills import load_fill_scenarios
-from costs.schedule import load_schedule_set
+from costs.schedule import ScheduleNotEffective, load_schedule_set
 from costs.ticks import InstrumentClass, align_limit, committed_tick_table, resolve_nse_cash_tick
 from execution.india_guard import IndiaAdmissionGuard
 from execution.ledger import ExecutionLedger
@@ -83,7 +83,7 @@ from .admission import (
     ShadowPreparation,
     VmDecision,
 )
-from .fills_port import CloseAttempt, CloseFill
+from .fills_port import CloseAttempt, CloseFill, price_close_fill, price_close_group
 from .report import build_report
 from .evidence import GENESIS, IST, EvidenceStore, RunManifest
 from .portfolio import (
@@ -273,6 +273,20 @@ class FillPort(Protocol):
     def fill(self, query: FillQuery) -> FillOutcome: ...
 
 
+class PreviewPort(Protocol):
+    """One read-only preview_order. ``None`` means the read did not happen. It never books."""
+
+    def preview(
+        self, *, stock_code: str, action: str, quantity: int, price: Decimal
+    ) -> Mapping[str, Any] | None: ...
+
+
+class SignalReplayPort(Protocol):
+    """Close-time check of the session's recorded signals. ``(False, detail)`` is a divergence."""
+
+    def verify(self, records: Sequence[Mapping[str, Any]]) -> tuple[bool, str]: ...
+
+
 class NoPostSubmissionEvidence:
     """The default fill source: nothing after the submission is known, so every attempt is INCONCLUSIVE.
 
@@ -288,6 +302,8 @@ class RunnerPorts:
     quotes: QuotePort
     reference: ReferencePort
     fills: FillPort = field(default_factory=NoPostSubmissionEvidence)
+    preview: Optional[PreviewPort] = None
+    signal_replay: Optional[SignalReplayPort] = None
 
 
 class LiveTablePins:
@@ -1247,6 +1263,7 @@ class ShadowRunner:
         self._record_account_snapshot(session, records)
         self._record_close_compares(session, records)
         self._record_charge_checks(records)
+        self._record_signal_replay(records)
         self._record_mutation_check(session)
         reconcile.apply_monitor(self._evidence)
 
@@ -1289,7 +1306,8 @@ class ShadowRunner:
 
     def _record_charge_checks(self, records: Sequence[Mapping[str, Any]]) -> None:
         seen = {str(r.get("intent_id")) for r in records if r.get("kind") == "charge_check"}
-        pause = False
+        intents = {str(r.get("intent_id")): r for r in records if r.get("kind") == "intent" and r.get("intent_id")}
+        pending_fills: list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]] = []
         for record in records:
             if record.get("kind") != "fill_result":
                 continue
@@ -1297,19 +1315,44 @@ class ShadowRunner:
             if not intent_id or intent_id in seen:
                 continue
             seen.add(intent_id)
+            pending_fills.append((intent_id, record, intents.get(intent_id), _recorded_charge_lines(record)))
+        two_sided_groups = self._two_sided_charge_groups(pending_fills)
+        pause = False
+        handled_groups: set[tuple[str, date]] = set()
+        for intent_id, record, intent, lines in pending_fills:
             raw = record.get("charges")
             booked = Decimal(str(raw)) if raw is not None else None
-            verdict = reconcile.compare_charges(booked_charges=booked, preview=None, estimate=None)
-            body: dict[str, Any] = {
-                "intent_id": intent_id,
-                "status": verdict.status,
-                "pauses_entries": verdict.pauses_entries,
-                "cost_schedule_defect": verdict.cost_schedule_defect,
-                "not_verifiable": list(verdict.not_verifiable),
-            }
-            if verdict.unverified:
-                body["unverified"] = list(verdict.unverified)
-            self._evidence.append("charge_check", body)
+            group_key = self._charge_group_key(record, intent) if lines else None
+            if group_key is not None and group_key in two_sided_groups:
+                if group_key in handled_groups:
+                    continue
+                handled_groups.add(group_key)
+                verdict = self._check_two_sided_group(two_sided_groups[group_key], group_key[1])
+                for item_id, _rec, _int, _ln in two_sided_groups[group_key]:
+                    self._append_charge_check(item_id, verdict)
+                pause = pause or verdict.pauses_entries
+                continue
+            estimate = None
+            failed = False
+            if lines:
+                try:
+                    estimate = self._recompute_charges(record, intent)
+                except (CostModelError, ScheduleNotEffective, InputError, KeyError):
+                    failed = True
+            if failed:
+                verdict = reconcile.ChargeVerdict(
+                    "breach", True, False, reconcile.CHARGE_COMPONENTS, reconcile.NOT_VERIFIABLE
+                )
+            else:
+                preview = self._preview_lines(record, intent, lines) if lines else None
+                verdict = reconcile.compare_charges(
+                    booked_charges=booked,
+                    recorded_lines=lines,
+                    preview=preview,
+                    estimate=estimate,
+                    tolerance=Decimal("0.01"),
+                )
+            self._append_charge_check(intent_id, verdict)
             pause = pause or verdict.pauses_entries
         if not pause:
             return
@@ -1320,18 +1363,255 @@ class ShadowRunner:
             self._evidence, reconcile.CHARGE_BREACH_EVENT, "a charge component differs from the pinned schedule by more than 0.01"
         )
 
+    def _append_charge_check(self, intent_id: str, verdict: reconcile.ChargeVerdict) -> None:
+        body: dict[str, Any] = {
+            "intent_id": intent_id,
+            "status": verdict.status,
+            "pauses_entries": verdict.pauses_entries,
+            "cost_schedule_defect": verdict.cost_schedule_defect,
+            "not_verifiable": list(verdict.not_verifiable),
+        }
+        if verdict.unverified:
+            body["unverified"] = list(verdict.unverified)
+        self._evidence.append("charge_check", body)
+
+    def _charge_group_key(
+        self, fill: Mapping[str, Any], intent: Mapping[str, Any] | None
+    ) -> tuple[str, date] | None:
+        if intent is None or not intent.get("isin"):
+            return None
+        try:
+            return str(intent["isin"]), _trade_date_of(fill)
+        except InputError:
+            return None
+
+    def _two_sided_charge_groups(
+        self, pending_fills: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]
+    ) -> dict[tuple[str, date], list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]]:
+        by_key: dict[tuple[str, date], list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]] = {}
+        for item in pending_fills:
+            _intent_id, fill, intent, lines = item
+            if not lines:
+                continue
+            key = self._charge_group_key(fill, intent)
+            if key is not None:
+                by_key.setdefault(key, []).append(item)
+        out: dict[tuple[str, date], list[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]]] = {}
+        for key, group in by_key.items():
+            sides = {str(intent.get("side") or "").upper() for _id, _f, intent, _ln in group if intent is not None}
+            if {"BUY", "SELL"} <= sides:
+                out[key] = group
+        return out
+
+    def _check_two_sided_group(
+        self,
+        group: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any] | None, dict[str, Any]]],
+        trade_date: date,
+    ) -> reconcile.ChargeVerdict:
+        try:
+            schedules = getattr(self._ports.fills, "charge_schedules", None)
+            if schedules is None:
+                schedules = load_schedule_set()
+            schedule = schedules.for_date(trade_date)
+            fills: list[TradeFill] = []
+            summed_lines: dict[str, Decimal] = {name: Decimal(0) for name in reconcile.CHARGE_COMPONENTS}
+            total_booked = Decimal(0)
+            has_booked = True
+            for intent_id, fill, intent, lines in group:
+                if intent is None:
+                    raise InputError("priced fill has no intent")
+                fills.append(
+                    TradeFill(
+                        intent_id,
+                        str(intent["isin"]),
+                        schedule.exchange,
+                        Side(str(intent["side"]).upper()),
+                        _whole_shares(fill.get("filled_quantity")),
+                        Decimal(str(fill["price"])),
+                        trade_date,
+                    )
+                )
+                raw = fill.get("charges")
+                if raw is None:
+                    has_booked = False
+                else:
+                    total_booked += Decimal(str(raw))
+                for name in reconcile.CHARGE_COMPONENTS:
+                    val = lines.get(name)
+                    if val is None:
+                        return reconcile.ChargeVerdict(
+                            "unverified", False, False, (name,), reconcile.NOT_VERIFIABLE
+                        )
+                    summed_lines[name] += Decimal(str(val))
+            estimate = price_close_group(fills, schedule)
+        except (CostModelError, ScheduleNotEffective, InputError, KeyError, ArithmeticError):
+            return reconcile.ChargeVerdict(
+                "breach", True, False, reconcile.CHARGE_COMPONENTS, reconcile.NOT_VERIFIABLE
+            )
+        return reconcile.compare_charges(
+            booked_charges=total_booked if has_booked else None,
+            recorded_lines=summed_lines,
+            preview=None,
+            estimate=estimate,
+            tolerance=Decimal("0.01"),
+        )
+
+    def _recompute_charges(
+        self, fill: Mapping[str, Any], intent: Mapping[str, Any] | None
+    ) -> Any:
+        """The pinned schedule's contract note for the booked quantity and price. One order, so a preview can be compared."""
+
+        if intent is None:
+            raise InputError("priced fill has no intent")
+        trade_date = _trade_date_of(fill)
+        quantity = _whole_shares(fill.get("filled_quantity"))
+        price = Decimal(str(fill["price"]))
+        side = Side(str(intent["side"]).upper())
+        schedules = getattr(self._ports.fills, "charge_schedules", None)
+        if schedules is None:
+            schedules = load_schedule_set()
+        schedule = schedules.for_date(trade_date)
+        return price_close_fill(
+            order_id=str(fill["intent_id"]),
+            isin=str(intent["isin"]),
+            side=side,
+            quantity=quantity,
+            price=price,
+            trade_date=trade_date,
+            schedule=schedule,
+        )
+
+    def _preview_lines(
+        self, fill: Mapping[str, Any], intent: Mapping[str, Any] | None, lines: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """One read-only preview when a port is wired and the booking has component lines. Absence is not a defect."""
+
+        port = self._ports.preview
+        if port is None or intent is None or not lines:
+            return None
+        isin = str(intent.get("isin") or "")
+        instrument = self._by_isin.get(isin)
+        if instrument is None:
+            return None
+        try:
+            quantity = _whole_shares(fill.get("filled_quantity"))
+            price = Decimal(str(fill["price"]))
+            action = str(intent["side"]).lower()
+        except (InputError, KeyError, ArithmeticError):
+            return None
+        if action not in ("buy", "sell"):
+            return None
+        try:
+            preview = port.preview(stock_code=instrument.stock_code, action=action, quantity=quantity, price=price)
+        except (RelayError, ValueError, TypeError):
+            return None
+        if not isinstance(preview, Mapping) or not preview:
+            return None
+        return preview
+
+    def _record_signal_replay(self, records: Sequence[Mapping[str, Any]]) -> None:
+        """A supplied replay hook. A divergence pauses entries through POLICY and leaves an open defect."""
+
+        port = self._ports.signal_replay
+        if port is None:
+            return
+        if any(r.get("kind") == "signal_replay" for r in records) or any(
+            r.get("kind") == "replay_defect" and r.get("code") == "signal_replay_mismatch" for r in records
+        ):
+            return
+        day = session_date_of(self._evidence.session_id).isoformat()
+        matched, detail = port.verify(records)
+        if matched:
+            if detail != "no_session_signals":
+                self._evidence.append(
+                    "signal_replay",
+                    {"as_of_date": day, "status": "matched", "detail": str(detail or "matched")[:500]},
+                )
+            return
+        self._evidence.append(
+            "signal_replay",
+            {"as_of_date": day, "status": "mismatch", "detail": str(detail or "mismatch")[:500]},
+        )
+        self._evidence.append("replay_defect", {"code": "signal_replay_mismatch", "detail": "unresolved"})
+        state = policy.run_state(self._evidence)
+        if any(item.event == "signal_replay_mismatch" for item in state.open_pauses):
+            return
+        policy.raise_event(
+            self._evidence,
+            "signal_replay_mismatch",
+            "close signal replay diverged from the recorded signal evidence",
+        )
+
     def _record_mutation_check(self, session: date) -> None:
         day = session.isoformat()
         records = self._evidence.records()
         if any(r.get("kind") == "mutation_check" and r.get("as_of_date") == day for r in records):
             return
-        verdict = reconcile.mutation_from_records(records)
+        paged = self._paged_audit()
+        if paged is None:
+            verdict = reconcile.mutation_from_records(records)
+            self._write_mutation_check(day, verdict)
+            self._abort_if_authorize(verdict)
+            return
+        window, chain_ok = paged
+        facts = []
+        for entry in window:
+            route, decision, codes = _audit_fact(entry)
+            facts.append(reconcile.AuditFact(route, decision, codes))
+            body: dict[str, Any] = {"route": route, "decision": decision}
+            if codes:
+                body["codes"] = list(codes)
+            self._evidence.append("vm_audit", body)
+        verdict = reconcile.classify_mutation(facts, _operator_lines(records))
+        gaps: list[str] = []
+        if not chain_ok:
+            gaps.append("chain_unverified")
+        if not self._build_matches():
+            gaps.append("build_mismatch")
+        if verdict.gap:
+            gaps.append(verdict.gap)
+        qualifying = bool(verdict.qualifying and chain_ok and self._build_matches() and not verdict.abort_text)
+        folded = reconcile.MutationVerdict(qualifying, gaps[0] if gaps else None, verdict.abort_text)
+        if folded.gap == "reset_without_operator_log":
+            self._evidence.append("replay_defect", {"code": "reset_without_operator_log", "detail": "unresolved"})
+        self._write_mutation_check(day, folded)
+        self._abort_if_authorize(folded)
+
+    def _write_mutation_check(self, day: str, verdict: reconcile.MutationVerdict) -> None:
         body: dict[str, Any] = {"qualifying": verdict.qualifying, "as_of_date": day}
         if verdict.gap:
             body["gap"] = verdict.gap
         if verdict.abort_text:
             body["abort_text"] = verdict.abort_text
         self._evidence.append("mutation_check", body)
+
+    def _abort_if_authorize(self, verdict: reconcile.MutationVerdict) -> None:
+        if not verdict.abort_text:
+            return
+        policy.raise_event(self._evidence, "vm_challenge_or_success", verdict.abort_text)
+        raise RunnerAbort(verdict.abort_text)
+
+    def _build_matches(self) -> bool:
+        pin = next((r for r in self._evidence.records() if r.get("kind") == "vm_build"), None)
+        return pin is not None and pin.get("digest") == self._build.digest
+
+    def _paged_audit(self) -> tuple[list[VmAuditEntry], bool] | None:
+        """Page the VM audit when the orders client can. ``None`` keeps the offline record fallback."""
+
+        audit_all = getattr(self._reader._orders, "audit_all", None)
+        if not callable(audit_all):
+            return None
+        try:
+            entries = list(audit_all())
+        except RelayError as error:
+            verdict = record_relay_stop(self._evidence, error)
+            assert verdict.event is not None
+            if verdict.kind == vm_codes.ABORT:
+                raise RunnerAbort(verdict.event) from None
+            raise RelayPause(verdict.event) from None
+        base_seq, base_sha = self._reader._base_seq, self._reader._base_sha256
+        window = [entry for entry in entries if entry.seq > base_seq]
+        return window, verify_vm_chain(window, base_seq=base_seq, base_sha256=base_sha)
 
     def _close_one_query(self, report: CloseReport, pid: str, record: Mapping[str, Any], submitted_at: str) -> None:
         """The default port: one query, and a fill only when the answer is a complete FILLED."""
@@ -1568,6 +1848,8 @@ def _fill_result_payload(pid: str, attempt_id: str, fill: CloseFill) -> dict[str
         body["filled_quantity"] = format(fill.quantity, "f")  # type: ignore[arg-type]
         body["price"] = format(fill.price, "f")  # type: ignore[arg-type]
         body["charges"] = format(fill.charges, "f")  # type: ignore[arg-type]
+        for name, amount in fill.components:
+            body[name] = format(amount, "f")
     if fill.result_hash:
         body["result_hash"] = fill.result_hash
     if fill.evidence_fetch_rule:
@@ -1603,6 +1885,55 @@ def _fill_result_payload(pid: str, attempt_id: str, fill: CloseFill) -> dict[str
 def _put(body: dict[str, Any], key: str, value: str | None) -> None:
     if isinstance(value, str) and value:
         body[key] = value
+
+
+_AUDIT_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}\Z")
+
+
+def _recorded_charge_lines(record: Mapping[str, Any]) -> dict[str, Decimal] | None:
+    lines: dict[str, Decimal] = {}
+    for name in reconcile.CHARGE_COMPONENTS:
+        raw = record.get(name)
+        if raw is None:
+            continue
+        lines[name] = Decimal(str(raw))
+    return lines or None
+
+
+def _trade_date_of(record: Mapping[str, Any]) -> date:
+    session_id = str(record.get("session_id") or "")
+    if len(session_id) == 10 and session_id.startswith("s-") and session_id[2:].isdigit():
+        raw = session_id[2:]
+        return date(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
+    raise InputError("priced fill has no session date")
+
+
+def _whole_shares(raw: Any) -> int:
+    amount = Decimal(str(raw))
+    if amount != amount.to_integral_value() or amount < 1:
+        raise InputError("filled quantity is not a whole share count")
+    return int(amount)
+
+
+def _operator_lines(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for record in records:
+        if record.get("kind") == "operator_review" and isinstance(record.get("line"), str):
+            lines.append(str(record["line"]))
+        elif record.get("kind") == "resume" and isinstance(record.get("reason"), str):
+            lines.append(str(record["reason"]))
+    return lines
+
+
+def _audit_fact(entry: VmAuditEntry) -> tuple[str, str, tuple[str, ...]]:
+    raw_route = entry.raw.get("route")
+    route = raw_route if isinstance(raw_route, str) else ""
+    if not _AUDIT_CODE.fullmatch(route):
+        tail = route.rsplit("/", 1)[-1]
+        route = tail if _AUDIT_CODE.fullmatch(tail) else "unmapped"
+    decision = entry.decision if _AUDIT_CODE.fullmatch(entry.decision) else "unmapped"
+    codes = tuple(code for code in entry.codes if _AUDIT_CODE.fullmatch(code))
+    return route, decision, codes
 
 
 def _breeze_by_symbol(records: Sequence[Mapping[str, Any]]) -> dict[str, Decimal]:
