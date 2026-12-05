@@ -42,6 +42,7 @@ from risk_india.state import LatchStore
 from execution.ledger import InvalidTransition
 from shadow_india import __main__ as cli
 from shadow_india import policy, vm_codes
+from shadow_india.reconcile import log_review
 from shadow_india import runtime as runtime_module
 from shadow_india.admission import (
     SIMULATOR_DRAWDOWN_BASIS,
@@ -2459,11 +2460,25 @@ def test_the_cli_commands_that_need_a_runtime_refuse_without_a_private_dir_and_t
 
 
 def test_the_cli_drives_decide_close_and_hand_flatten_through_an_injected_runner(world):
+    """The default close is all ``no_post_submission_evidence``. D-30 stops the next order step until that code is reviewed."""
     code, decided = run_cli(cli_args(world, "decide"), runtime_factory=lambda args: world.runner)
     assert code == 0 and decided["status"] == "done" and len(decided["intents"]) == 3
     code, closed = run_cli(cli_args(world, "close"), runtime_factory=lambda args: world.runner)
     assert code == 0 and closed["outcome"] == "ok" and closed["witness"]
-    code, flat = run_cli(cli_args(world, "hand-flatten", "--reason", "by hand"), runtime_factory=lambda args: world.runner)
+    required = [r["code"] for r in world.records("review_required")]
+    assert required == ["no_post_submission_evidence"]
+    code, blocked = run_cli(
+        cli_args(world, "hand-flatten", "--reason", "by hand"), runtime_factory=lambda args: world.runner
+    )
+    assert (code, blocked) == (1, {"refused": "inconclusive_review_required"})
+    log_review(
+        world.evidence,
+        "no_post_submission_evidence",
+        "operator accepts the R-14 gap policy and the R-15 band",
+    )
+    code, flat = run_cli(
+        cli_args(world, "hand-flatten", "--reason", "by hand"), runtime_factory=lambda args: world.runner
+    )
     assert code == 0
 
 
