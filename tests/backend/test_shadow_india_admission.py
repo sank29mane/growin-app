@@ -900,3 +900,35 @@ def test_with_no_samples_no_pin_field_is_written_and_admission_denies(tmp_path):
         assert not any(k.startswith("quote_") or k == "tick_reference" for k in evidence.records[0])
     finally:
         rig.close()
+
+
+def test_prepare_writes_nse_symbol_when_given_and_omits_it_for_pre_d34(tmp_path):
+    from shadow_india.evidence import validate_payload
+
+    rig = make_rig(tmp_path, simulator=FixedFill("100.00"))
+    try:
+        ev_cas = _ListEvidence()
+        run(
+            _prep_with(rig, ev_cas).prepare(
+                session_id="s-1", signal_id="p-cas", leg="entry", symbol=SYMBOL, side="BUY", quantity=2,
+                limit_price="100.00", samples=samples(NOW), nse_symbol="RELIANCE",
+            )
+        )
+        intent_cas = ev_cas.records[0]
+        assert intent_cas["nse_symbol"] == "RELIANCE"
+        validate_payload(
+            "intent", {k: v for k, v in intent_cas.items() if k != "kind"}, require_intent_nse_symbol=True
+        )
+
+        ev_legacy = _ListEvidence()
+        run(
+            _prep_with(rig, ev_legacy).prepare(
+                session_id="s-1", signal_id="p-leg", leg="entry", symbol=SYMBOL, side="BUY", quantity=2,
+                limit_price="100.00", samples=samples(NOW),
+            )
+        )
+        intent_legacy = ev_legacy.records[0]
+        assert "nse_symbol" not in intent_legacy
+        validate_payload("intent", {k: v for k, v in intent_legacy.items() if k != "kind"})
+    finally:
+        rig.close()

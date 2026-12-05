@@ -540,6 +540,7 @@ class ShadowPreparation:
         quantity: int | str | Decimal,
         limit_price: Decimal | str,
         samples: Sequence[QuoteSample],
+        nse_symbol: Optional[str] = None,
     ) -> PrepareResult:
         proposal_id = self.proposal_id(session_id, signal_id, leg)
         intent = self._adapter.build_intent(
@@ -559,6 +560,7 @@ class ShadowPreparation:
                 "side": side,
                 "quantity": _text(intent.quantity),
                 "limit_price": _text(intent.limit_price),
+                **({"nse_symbol": nse_symbol} if nse_symbol is not None else {}),
                 **quote_pin_fields(decision_sample(samples)),
             },
         )

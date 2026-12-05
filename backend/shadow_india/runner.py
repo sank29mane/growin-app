@@ -57,6 +57,7 @@ from costs.ticks import InstrumentClass, align_limit, committed_tick_table, reso
 from execution.india_guard import IndiaAdmissionGuard
 from execution.ledger import ExecutionLedger
 from pilot_data import cas_snapshots as _cas_snapshots
+from pilot_data import security_master
 from pilot_data.constituents import latest_index_list
 from pilot_data.core import PilotDataError, canonical_sha256
 from pilot_data.price_bands import band_for_upcoming_session
@@ -885,6 +886,30 @@ class ShadowRunner:
             key_id=self._identity.key_id,
         )
 
+    def _resolve_icici_nse_symbol(self, session: date, instrument: Instrument) -> tuple[Optional[str], Optional[str]]:
+        """Resolve today's NSE symbol for ``instrument.stock_code`` from the exact IST session-date ICICI master.
+
+        Never falls back to ``latest_snapshot`` or ``instrument.symbol``. Missing snapshot or row refuses with
+        ``icici_master_missing``.
+        """
+
+        store = self._base_inputs.store
+        try:
+            snapshot = security_master.snapshot_on(store, session)
+        except PilotDataError as exc:
+            if exc.code == "store_read_only":
+                return None, "icici_master_missing"
+            return None, f"icici_master_invalid:{exc.code}"
+        if snapshot is None or snapshot.snapshot_date != session:
+            return None, "icici_master_missing"
+        try:
+            row = security_master.lookup_stock_code(store, snapshot, instrument.stock_code)
+        except PilotDataError as exc:
+            return None, f"icici_master_invalid:{exc.code}"
+        if row is None or not row.nse_symbol.strip():
+            return None, "icici_master_missing"
+        return row.nse_symbol, None
+
     async def _submit(
         self, *, session: date, instrument: Instrument, side: str, quantity: int, limit: Decimal, reason: str,
         batch_id: Optional[str], signal_id: str, leg: str, report: DecideReport,
@@ -917,6 +942,12 @@ class ShadowRunner:
                 return None
             report.skipped.append((instrument.isin, f"body_invalid:{exc.reason}"))
             return None
+        nse_symbol: Optional[str] = None
+        if self._evidence.manifest.cas_procedure_version is not None:
+            nse_symbol, icici_refusal = self._resolve_icici_nse_symbol(session, instrument)
+            if icici_refusal is not None:
+                report.skipped.append((instrument.isin, icici_refusal))
+                return None
         try:
             samples = self._ports.quotes.samples(instrument)
         except RelayError as error:
@@ -926,7 +957,7 @@ class ShadowRunner:
         self._mint.register(proposal_id, body)
         outcome = await self._prep.prepare(
             session_id=session_id, signal_id=signal_id, leg=leg, symbol=instrument.symbol, side=side,
-            quantity=quantity, limit_price=limit, samples=samples,
+            quantity=quantity, limit_price=limit, samples=samples, nse_symbol=nse_symbol,
         )
         report.intents.append((proposal_id, outcome.status))
         return outcome

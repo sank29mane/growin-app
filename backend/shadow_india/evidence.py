@@ -137,7 +137,8 @@ SCHEMAS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     "intent": (
         {"intent_id": "id", "signal_id": "id", "leg": "id", "intent_sha256": "sha", "symbol": "symbol",
          "side": "code", "quantity": "dec", "limit_price": "dec"},
-        {"isin": "isin", "series": "series", "reference_quote": "dec", "reason": "text", **QUOTE_PIN_FIELDS},
+        {"isin": "isin", "series": "series", "nse_symbol": "symbol", "reference_quote": "dec", "reason": "text",
+         **QUOTE_PIN_FIELDS},
     ),
     "admission": (
         {"intent_id": "id", "decision": "code", "reason_code": "code"},
@@ -353,7 +354,13 @@ def _scan_for_secrets(payload: Mapping[str, Any], forbidden: Sequence[str]) -> N
             raise EvidenceRefused("ip_refused")
 
 
-def validate_payload(kind: str, payload: Mapping[str, Any], *, forbidden: Sequence[str] = ()) -> dict[str, Any]:
+def validate_payload(
+    kind: str,
+    payload: Mapping[str, Any],
+    *,
+    forbidden: Sequence[str] = (),
+    require_intent_nse_symbol: bool = False,
+) -> dict[str, Any]:
     """Return the checked body (without ``session_id``) or raise EvidenceRefused. No side effects."""
 
     if kind not in SCHEMAS:
@@ -373,6 +380,8 @@ def validate_payload(kind: str, payload: Mapping[str, Any], *, forbidden: Sequen
     for name in required:
         if name not in body:
             raise EvidenceRefused("missing_field")
+    if kind == "intent" and require_intent_nse_symbol and "nse_symbol" not in body:
+        raise EvidenceRefused("missing_field")
     for name, value in body.items():
         if not _check_type(allowed[name], value):
             raise EvidenceRefused("bad_field")
@@ -870,7 +879,12 @@ class EvidenceStore:
     # -- the port -----------------------------------------------------------------------------
 
     def append(self, kind: str, payload: Mapping[str, Any]) -> Mapping[str, Any]:
-        body = validate_payload(kind, payload, forbidden=self._forbidden)
+        body = validate_payload(
+            kind,
+            payload,
+            forbidden=self._forbidden,
+            require_intent_nse_symbol=self.manifest.cas_procedure_version is not None,
+        )
         now = self._clock()
         if now.tzinfo is None:
             raise EvidenceRefused("naive_clock")
