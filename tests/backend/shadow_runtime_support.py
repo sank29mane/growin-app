@@ -217,6 +217,8 @@ class Env:
         out = [command, "--root", str(self.root), "--run-id", RUN, "--session", session.isoformat()]
         if private:
             out += ["--private-dir", str(self.private)]
+        if command == "open-run" and "--cas-procedure-version" not in extra:
+            out += ["--cas-procedure-version", "1"]
         return out + list(extra)
 
     def factory(self, **kwargs: Any) -> Callable[[Any], Any]:

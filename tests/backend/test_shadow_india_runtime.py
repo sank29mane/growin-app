@@ -1264,3 +1264,135 @@ def test_open_run_builds_no_admission_guard_and_no_latch(env, capsys, monkeypatc
     opened(env, capsys)
     assert guards == [] and latches == []
     assert not env.latch_path().exists()  # nothing touched the latch file
+
+
+# --- D-34 CAS run manifest identity admission and validation (64-04 Task 1) ------------------------------------------
+
+
+def _cas_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from cas_testkit import ProcedureLogFile
+    from costs import cas_class
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    log = ProcedureLogFile(tmp_path / "nse_cas_procedure.json")
+    monkeypatch.setattr(cas_class, "PROCEDURE_PATH", log.path)
+    return log
+
+
+def _strip_cas_from_manifest(env) -> None:
+    path = env.evidence_dir() / "manifest.json"
+    data = json.loads(path.read_text())
+    data.pop("cas_procedure_version", None)
+    data["hashes"].pop("cas_procedure_spec", None)
+    data["hashes"].pop("cas_procedure_impl", None)
+    data.pop("manifest_sha256")
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    data["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+    path.write_bytes(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n")
+
+
+def test_cli_open_run_requires_cas_procedure_version_flag(env, capsys, spies):
+    before = everything(env)
+    argv = [
+        "open-run", "--root", str(env.root), "--run-id", RUN, "--session", SESSION.isoformat(),
+        "--private-dir", str(env.private),
+    ]
+    code = cli.main(argv, runtime_factory=env.factory())
+    assert code == cli.EXIT_USAGE
+    assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+
+def test_cli_open_run_refuses_bad_cas_procedure_before_relay_or_writes(env, capsys, spies, monkeypatch):
+    from pilot_data import cas_snapshots
+
+    log = _cas_log(env.tmp, monkeypatch)
+    log.approve(1)
+    before = everything(env)
+    for version, expected in (
+        ("0", "cas_procedure_version_invalid"),
+        ("-1", "cas_procedure_version_invalid"),
+        ("99", "cas_procedure_unapproved"),
+    ):
+        argv = [
+            "open-run", "--root", str(env.root), "--run-id", RUN, "--session", SESSION.isoformat(),
+            "--private-dir", str(env.private), "--cas-procedure-version", version,
+        ]
+        exit_code = cli.main(argv, runtime_factory=env.factory())
+        out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert (exit_code, out) == (EXIT_REFUSED, {"refused": expected})
+        assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+    log.revoke(1)
+    log.approve(2)
+    argv = [
+        "open-run", "--root", str(env.root), "--run-id", RUN, "--session", SESSION.isoformat(),
+        "--private-dir", str(env.private), "--cas-procedure-version", "1",
+    ]
+    exit_code = cli.main(argv, runtime_factory=env.factory())
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (exit_code, out) == (EXIT_REFUSED, {"refused": "cas_procedure_revoked"})
+    assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+    monkeypatch.setattr(cas_snapshots, "running_identity", lambda: ("a" * 64, "b" * 64))
+    argv_v2 = [
+        "open-run", "--root", str(env.root), "--run-id", RUN, "--session", SESSION.isoformat(),
+        "--private-dir", str(env.private), "--cas-procedure-version", "2",
+    ]
+    exit_code = cli.main(argv_v2, runtime_factory=env.factory())
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (exit_code, out) == (EXIT_REFUSED, {"refused": "cas_procedure_identity_differs"})
+    assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+
+def test_cli_open_run_pins_cas_procedure_identity_in_manifest(env, capsys):
+    from pilot_data import cas_snapshots
+
+    spec, impl = cas_snapshots.running_identity()
+    opened(env, capsys)
+    raw = json.loads((env.evidence_dir() / "manifest.json").read_text())
+    assert raw["cas_procedure_version"] == 1
+    assert raw["hashes"]["cas_procedure_spec"] == spec
+    assert raw["hashes"]["cas_procedure_impl"] == impl
+
+
+def test_cli_decide_and_close_refuse_missing_cas_pin_before_relay_or_writes(env, capsys, spies):
+    opened(env, capsys)
+    _strip_cas_from_manifest(env)
+    spies.clear()
+    before = everything(env)
+    for command in ("decide", "close"):
+        assert go(env, capsys, command) == (EXIT_REFUSED, {"refused": "cas_procedure_version_missing"})
+        assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+
+def test_cli_decide_and_close_refuse_revoked_or_changed_cas_pin_before_relay_or_writes(env, capsys, spies, monkeypatch):
+    from pilot_data import cas_snapshots
+
+    log = _cas_log(env.tmp, monkeypatch)
+    log.approve(1)
+    opened(env, capsys)
+    spies.clear()
+
+    log.revoke(1)
+    log.approve(2)
+    before = everything(env)
+    for command in ("decide", "close"):
+        assert go(env, capsys, command) == (EXIT_REFUSED, {"refused": "cas_procedure_version_changed"})
+        assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+    log2 = _cas_log(env.tmp / "l2", monkeypatch)
+    log2.approve(1)
+    log2.approve(2, spec="1" * 64, impl="2" * 64)
+    monkeypatch.setattr(cas_snapshots, "running_identity", lambda: ("1" * 64, "2" * 64))
+    for command in ("decide", "close"):
+        assert go(env, capsys, command) == (EXIT_REFUSED, {"refused": "cas_procedure_version_changed"})
+        assert everything(env) == before and spies.link == [] and spies.writable_opens == 0
+
+
+def test_cli_hand_flatten_and_resume_stay_unblocked_by_cas_pin(env, capsys):
+    opened(env, capsys)
+    _strip_cas_from_manifest(env)
+    code, flat = go(env, capsys, "hand-flatten", "--reason", "operator flatten")
+    assert code == 0 and flat["status"] == "done"
+    code, res = go(env, capsys, "resume", "--reason", "operator cleared")
+    assert code == 0 and len(res["resumed"]) == 1

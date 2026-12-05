@@ -474,6 +474,7 @@ class RunManifest:
     hashes: Mapping[str, str]
     manifest_sha256: str
     holdout_dated_inputs: bool = False  # D-31: the run reads inputs that may be dated inside the sealed 62 holdout
+    cas_procedure_version: int | None = None  # D-34: approved CAS snapshot procedure version pinned at open-run
 
     def mismatches(self, current: Mapping[str, str]) -> tuple[str, ...]:
         """Names whose current hash differs from the manifest, or that one side lacks. Sorted."""
@@ -483,9 +484,14 @@ class RunManifest:
 
 
 def _manifest_body(
-    run_id: str, run_class: str, created: datetime, hashes: Mapping[str, str], holdout_dated_inputs: bool
+    run_id: str,
+    run_class: str,
+    created: datetime,
+    hashes: Mapping[str, str],
+    holdout_dated_inputs: bool,
+    cas_procedure_version: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    body: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "run_id": run_id,
         "run_class": run_class,
@@ -494,6 +500,9 @@ def _manifest_body(
         "hashes": dict(sorted(hashes.items())),
         "holdout_dated_inputs": holdout_dated_inputs,
     }
+    if cas_procedure_version is not None:
+        body["cas_procedure_version"] = cas_procedure_version
+    return body
 
 
 @dataclass(frozen=True)
@@ -565,14 +574,16 @@ class _Run:
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             raise EvidenceCorrupt("manifest_invalid") from exc
         base_keys = {"schema", "run_id", "run_class", "created_utc", "created_ist", "hashes", "manifest_sha256"}
-        # ``holdout_dated_inputs`` is written by every ``create``; a manifest from before the field existed lacks it and
-        # reads as False, which a holdout-dated read refuses.
-        if not isinstance(data, dict) or set(data) not in (base_keys, base_keys | {"holdout_dated_inputs"}):
+        optional_keys = {"holdout_dated_inputs", "cas_procedure_version"}
+        # ``holdout_dated_inputs`` and ``cas_procedure_version`` may be absent in manifests from before those fields
+        # existed; they read as False and None so callers fail closed on the missing flag or pin.
+        if not isinstance(data, dict) or not base_keys <= set(data) or not (set(data) - base_keys) <= optional_keys:
             raise EvidenceCorrupt("manifest_invalid")
         digest = data["manifest_sha256"]
         if not isinstance(digest, str) or hashlib.sha256(_canonical({k: v for k, v in data.items() if k != "manifest_sha256"})).hexdigest() != digest:
             raise EvidenceCorrupt("manifest_hash_mismatch")
         hashes = data["hashes"]
+        cas_version = data.get("cas_procedure_version")
         if (
             data["schema"] != MANIFEST_SCHEMA
             or data["run_id"] != self.run_id
@@ -581,11 +592,12 @@ class _Run:
             or not hashes
             or not all(isinstance(k, str) and re.match(r"^[a-z][a-z0-9_]{0,40}\Z", k) and isinstance(v, str) and _HEX64.match(v) for k, v in hashes.items())
             or not isinstance(data.get("holdout_dated_inputs", False), bool)
+            or ("cas_procedure_version" in data and (isinstance(cas_version, bool) or not isinstance(cas_version, int) or cas_version < 1))
         ):
             raise EvidenceCorrupt("manifest_invalid")
         return RunManifest(
             self.run_id, data["run_class"], str(data["created_utc"]), str(data["created_ist"]), dict(hashes), digest,
-            data.get("holdout_dated_inputs", False),
+            data.get("holdout_dated_inputs", False), cas_version,
         )
 
     def read_anchor(self) -> tuple[int, str]:
@@ -702,6 +714,7 @@ class EvidenceStore:
         session_id: str,
         hashes: Mapping[str, str],
         holdout_dated_inputs: bool = False,
+        cas_procedure_version: int | None = None,
         clock: Clock = _utc_now,
         forbidden: Sequence[str] = (),
     ) -> "EvidenceStore":
@@ -709,6 +722,10 @@ class EvidenceStore:
             raise EvidenceRefused("bad_run_id")
         if not isinstance(holdout_dated_inputs, bool):
             raise EvidenceRefused("bad_holdout_flag")
+        if cas_procedure_version is not None and (
+            isinstance(cas_procedure_version, bool) or not isinstance(cas_procedure_version, int) or cas_procedure_version < 1
+        ):
+            raise EvidenceRefused("bad_cas_procedure_version")
         if run_class not in RUN_CLASSES:
             raise EvidenceRefused("bad_run_class")
         if not _check_type("id", session_id):
@@ -720,7 +737,14 @@ class EvidenceStore:
             raise EvidenceRefused("bad_manifest_hashes")
         # Every field the manifest and later records will carry, scanned before the first byte is written.
         _scan_for_secrets(
-            {"run_id": run_id, "run_class": run_class, "session_id": session_id, "hashes": dict(hashes)}, forbidden
+            {
+                "run_id": run_id,
+                "run_class": run_class,
+                "session_id": session_id,
+                "hashes": dict(hashes),
+                **({"cas_procedure_version": cas_procedure_version} if cas_procedure_version is not None else {}),
+            },
+            forbidden,
         )
         base = _refuse_unsafe_root(Path(root))
         base.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
@@ -736,7 +760,7 @@ class EvidenceStore:
         _write_new_file(run.anchor, _canonical({"head_sha256": GENESIS, "seq": 0}) + b"\n")
         _write_new_file(run.log, b"")
         _write_new_file(run.lock, b"")
-        body = _manifest_body(run_id, run_class, now, hashes, holdout_dated_inputs)
+        body = _manifest_body(run_id, run_class, now, hashes, holdout_dated_inputs, cas_procedure_version)
         digest = hashlib.sha256(_canonical(body)).hexdigest()
         _write_new_file(run.manifest_path, _canonical({**body, "manifest_sha256": digest}) + b"\n")  # last: commits create
         _fsync_dir(run.dir)
@@ -943,6 +967,16 @@ def _run_of(root: str | Path, run_id: str) -> _Run:
     return _Run(_refuse_unsafe_root(Path(root)) / run_id, run_id)
 
 
+def read_manifest(root: str | Path, run_id: str) -> RunManifest:
+    """Verify and return a run's manifest read-only. Raises EvidenceCorrupt without writing a sidecar."""
+
+    run = _run_of(root, run_id)
+    recorded = run.recorded_sidecar_code() if run.dir.is_dir() else None
+    if recorded is not None:
+        raise EvidenceCorrupt(recorded)
+    return run.read_manifest()
+
+
 def read_records(root: str | Path, run_id: str) -> list[dict[str, Any]]:
     """Verify a run read-only and return its records. Raises EvidenceCorrupt without writing a sidecar."""
 
@@ -988,6 +1022,7 @@ __all__ = [
     "SCHEMAS",
     "WitnessMismatch",
     "default_root",
+    "read_manifest",
     "read_records",
     "validate_payload",
     "verify_witness",

@@ -48,12 +48,15 @@ from brokers.breeze_gateway.orders import (
     intent_body,
     intent_sha256,
 )
+from costs import cas_class as _cas_class
+from costs.cas_class import ProcedureEntry
 from costs.core import Side
 from costs.fills import load_fill_scenarios
 from costs.schedule import load_schedule_set
 from costs.ticks import InstrumentClass, align_limit, committed_tick_table, resolve_nse_cash_tick
 from execution.india_guard import IndiaAdmissionGuard
 from execution.ledger import ExecutionLedger
+from pilot_data import cas_snapshots as _cas_snapshots
 from pilot_data.constituents import latest_index_list
 from pilot_data.core import PilotDataError, canonical_sha256
 from pilot_data.price_bands import band_for_upcoming_session
@@ -78,7 +81,7 @@ from .admission import (
     ShadowPreparation,
     VmDecision,
 )
-from .evidence import GENESIS, IST, EvidenceStore
+from .evidence import GENESIS, IST, EvidenceStore, RunManifest
 from .portfolio import (
     CORPORATE_ACTION_PAUSE,
     ExitProposal,
@@ -105,6 +108,8 @@ from .vm_replay import BuildIdentity, complete_stored, replay_sessions
 DECIDE_OPENS = time(9, 30)
 DECIDE_CLOSES = time(10, 0)
 RUN_CLASS_QUALIFYING = "qualifying"
+CAS_SPEC_PIN = "cas_procedure_spec"
+CAS_IMPL_PIN = "cas_procedure_impl"
 LEG_ENTRY = "entry"
 LEG_EXIT = "exit"  # an exit obligation's sell: its proposal id IS ``exit_intent_id(obligation_id, attempt)``
 LEG_SWING = "swing"  # a strategy sell (a held name fell out of the hold cutoff)
@@ -619,7 +624,7 @@ class ShadowRunner:
         state = self._state()
         return state.aborted or any(p.scope == policy.SCOPE_ALL for p in state.open_pauses)
 
-    def _refuse_unless_decidable(self, session: date) -> None:
+    def _refuse_unless_decidable(self, session: date, *, require_cas: bool = True) -> None:
         self._state().require(policy.STEP_READ_ONLY)  # an abort refuses everything, with RunAborted
         if self._evidence.manifest.run_class == RUN_CLASS_QUALIFYING:
             raise DecideRefused("run_class_qualifying")
@@ -632,6 +637,8 @@ class ShadowRunner:
         local = now.astimezone(IST)
         if local.date() != session or not DECIDE_OPENS <= local.time() < DECIDE_CLOSES:
             raise DecideRefused("outside_decide_window")
+        if require_cas:
+            require_manifest_cas_procedure(self._evidence.manifest)
         health = self._health.health()
         if getattr(health, "state", None) != "active" or getattr(health, "egress_ok", None) is not True:
             raise DecideRefused("relay_not_active")
@@ -1077,7 +1084,7 @@ class ShadowRunner:
 
         if not isinstance(reason, str) or not reason.strip():
             raise DecideRefused("reason_required")
-        self._refuse_unless_decidable(session)
+        self._refuse_unless_decidable(session, require_cas=False)
         report = DecideReport(session)
         try:
             asyncio.run(self._hand_flatten(session, reason.strip(), report, include_corporate_action))
@@ -1136,26 +1143,29 @@ class ShadowRunner:
     def close(self, session: date) -> CloseReport:
         report = CloseReport(session)
         state = self._state()
-        if not state.aborted:
+        if state.aborted:
+            report.outcome = "aborted"
+        else:
+            require_manifest_cas_procedure(self._evidence.manifest)
             # As in ``decide``: a replay that stopped after its FAIL record still owes a pause, and nothing may be booked
             # or expired past it (#646 residual).
             records = self._evidence.records()
             complete_stored(records, replay_sessions(records), ReplayEnforcementSink(self._evidence))
             state = self._state()
-        if state.aborted:
-            report.outcome = "aborted"
-        elif any(p.scope == policy.SCOPE_ALL for p in state.open_pauses):
-            report.outcome = "paused"  # nothing is booked or expired under an open pause: resume first
-        else:
-            try:
-                self._close_steps(session, report)
-            except RunnerAbort:
+            if state.aborted:
                 report.outcome = "aborted"
-            except RelayPause:
-                report.outcome = "paused"
-            except (ShadowAbort, PortfolioAborted) as exc:
-                self._record_abort(exc)
-                report.outcome = "aborted"
+            elif any(p.scope == policy.SCOPE_ALL for p in state.open_pauses):
+                report.outcome = "paused"  # nothing is booked or expired under an open pause: resume first
+            else:
+                try:
+                    self._close_steps(session, report)
+                except RunnerAbort:
+                    report.outcome = "aborted"
+                except RelayPause:
+                    report.outcome = "paused"
+                except (ShadowAbort, PortfolioAborted) as exc:
+                    self._record_abort(exc)
+                    report.outcome = "aborted"
         self._evidence.append(
             "session_close", {"outcome": report.outcome, "record_count": len(self._evidence.records())}
         )
@@ -1246,6 +1256,59 @@ class OpenRunRefused(Exception):
         self.code = code
 
 
+def require_open_run_cas_procedure(version: Any) -> ProcedureEntry:
+    """Verify the requested CAS procedure version is approved, unrevoked and matches running code (D-34)."""
+
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise OpenRunRefused("cas_procedure_version_invalid")
+    try:
+        log = _cas_class.load_procedure_log()
+    except (ValueError, OSError) as exc:
+        raise OpenRunRefused("cas_procedure_file_invalid") from exc
+    entry = _cas_class.approved_entry(log, version)
+    if entry is None:
+        raise OpenRunRefused("cas_procedure_revoked" if version in log.revoked else "cas_procedure_unapproved")
+    spec, impl = _cas_snapshots.running_identity()
+    if entry.spec_sha256 != spec or entry.impl_sha256 != impl:
+        raise OpenRunRefused("cas_procedure_identity_differs")
+    return entry
+
+
+def require_manifest_cas_procedure(manifest: RunManifest) -> ProcedureEntry:
+    """Verify a run manifest's pinned CAS procedure version and hashes against the live approval log and code (D-34).
+
+    Refuses ``cas_procedure_version_missing`` when the pin is absent, and ``cas_procedure_version_changed`` when the
+    pinned version was revoked, cannot be verified, or no longer matches running code. Never falls back to another
+    version.
+    """
+
+    version = manifest.cas_procedure_version
+    spec_pin = manifest.hashes.get(CAS_SPEC_PIN)
+    impl_pin = manifest.hashes.get(CAS_IMPL_PIN)
+    if (
+        version is None
+        or spec_pin is None
+        or impl_pin is None
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+        or version < 1
+    ):
+        raise DecideRefused("cas_procedure_version_missing")
+    try:
+        log = _cas_class.load_procedure_log()
+    except (ValueError, OSError) as exc:
+        raise DecideRefused("cas_procedure_version_changed") from exc
+    entry = _cas_class.approved_entry(log, version)
+    if entry is None:
+        raise DecideRefused("cas_procedure_version_changed")
+    if entry.spec_sha256 != spec_pin or entry.impl_sha256 != impl_pin:
+        raise DecideRefused("cas_procedure_version_changed")
+    running_spec, running_impl = _cas_snapshots.running_identity()
+    if spec_pin != running_spec or impl_pin != running_impl:
+        raise DecideRefused("cas_procedure_version_changed")
+    return entry
+
+
 def open_run(
     root: Any,
     *,
@@ -1254,26 +1317,33 @@ def open_run(
     orders: OrdersClient,
     build: VmBuild,
     mint_limits_sha256: str,
+    cas_procedure_version: int,
     run_class: str = "plumbing",
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     forbidden: Sequence[str] = (),
 ) -> EvidenceStore:
-    """Create the run: the ten pins in the manifest, ``holdout_dated_inputs=True`` and the cadence and audit anchors.
+    """Create the run: the ten pins plus CAS procedure pins in the manifest, ``holdout_dated_inputs=True`` and anchors.
 
     Fails closed unless both index lists were fetched on or before the window start (the S-1 cutoff is the IST fetch
-    date), because the universe at S-1 is built from them.
+    date), because the universe at S-1 is built from them, and unless ``cas_procedure_version`` is approved, unrevoked
+    and matches the running CAS procedure identity.
     """
 
     for name in ("nifty500", "smallcap250"):
         if latest_index_list(inputs.store, name, fetched_by=inputs.window_start) is None:  # type: ignore[arg-type]
             raise OpenRunRefused("index_list_snapshot_not_seeded")
     identity = checked_build(build)  # before anything is created: a digest that does not recompute writes nothing
-    hashes = inputs.current_hashes()
+    cas_entry = require_open_run_cas_procedure(cas_procedure_version)
+    hashes = {
+        **inputs.current_hashes(),
+        CAS_SPEC_PIN: cas_entry.spec_sha256,
+        CAS_IMPL_PIN: cas_entry.impl_sha256,
+    }
     audit = orders.audit_all()
     base_seq, base_sha = (audit[-1].seq, audit[-1].entry_sha256) if audit else (0, GENESIS)
     store = EvidenceStore.create(
         root, run_id=run_id, run_class=run_class, session_id=session_id_for(inputs.run_start_session), hashes=hashes,
-        holdout_dated_inputs=True, clock=clock, forbidden=forbidden,
+        holdout_dated_inputs=True, cas_procedure_version=cas_entry.procedure_version, clock=clock, forbidden=forbidden,
     )
     store.append(
         "run_start",
@@ -1372,6 +1442,8 @@ __all__ = [
     "checked_build",
     "exit_obligation_id",
     "open_run",
+    "require_manifest_cas_procedure",
+    "require_open_run_cas_procedure",
     "session_date_of",
     "session_id_for",
     "verify_vm_chain",

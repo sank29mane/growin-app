@@ -53,7 +53,7 @@ def test_open_run_gets_past_the_index_list_precondition_on_a_seeded_store(world,
     ss.seed(world, tmp_path / "session")
     with PilotDataStore(tmp_path / "session", workspace="india", read_only=True) as seeded:
         with pytest.raises(PastTheIndexListCheck):  # raised by the line after the check
-            open_run(tmp_path / "ev", run_id="run64", inputs=inputs_for(seeded), orders=None, build=BUILD, mint_limits_sha256="b" * 64)
+            open_run(tmp_path / "ev", run_id="run64", inputs=inputs_for(seeded), orders=None, build=BUILD, mint_limits_sha256="b" * 64, cas_procedure_version=1)
     assert not (tmp_path / "ev").exists()
 
 
@@ -69,7 +69,7 @@ def test_open_run_refuses_on_a_store_seeded_from_a_research_store_with_no_list_f
     with PilotDataStore(tmp_path / "session", workspace="india", read_only=True) as seeded:
         assert latest_index_list(seeded, "nifty500", fetched_by=ss.WINDOW[0]) is None
         with pytest.raises(OpenRunRefused) as caught:
-            open_run(tmp_path / "ev", run_id="run64", inputs=inputs_for(seeded), orders=None, build=BUILD, mint_limits_sha256="b" * 64)
+            open_run(tmp_path / "ev", run_id="run64", inputs=inputs_for(seeded), orders=None, build=BUILD, mint_limits_sha256="b" * 64, cas_procedure_version=1)
     assert caught.value.code == "index_list_snapshot_not_seeded"
 
 

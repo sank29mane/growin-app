@@ -1307,6 +1307,65 @@ def test_create_refuses_a_flag_that_is_not_a_boolean(tmp_path):
     assert refused.value.code == "bad_holdout_flag" and not (tmp_path / RUN).exists()
 
 
+# --- D-34 CAS procedure manifest identity: structured, hash-bound, historically readable -------------------------
+
+
+def test_manifest_cas_procedure_version_required(tmp_path):
+    with_cas = make_store(tmp_path / "with_cas", holdout_dated_inputs=True, cas_procedure_version=1)
+    plain = make_store(tmp_path / "plain", holdout_dated_inputs=True)
+    on = json.loads((with_cas.run_dir / MANIFEST_NAME).read_text())
+    off = json.loads((plain.run_dir / MANIFEST_NAME).read_text())
+    assert on["cas_procedure_version"] == 1 and "cas_procedure_version" not in off
+    assert on["created_utc"] == off["created_utc"] and on["manifest_sha256"] != off["manifest_sha256"]
+    reopened = EvidenceStore.open(tmp_path / "with_cas", run_id=RUN, session_id=SESSION, clock=lambda: FIXED)
+    assert reopened.manifest.cas_procedure_version == 1
+    assert EvidenceStore.open(tmp_path / "plain", run_id=RUN, session_id=SESSION).manifest.cas_procedure_version is None
+
+    # Historical pre-D-31/pre-D-34 manifest (base keys only) still opens with cas_procedure_version=None.
+    path = plain.run_dir / MANIFEST_NAME
+    data = json.loads(path.read_text())
+    data.pop("holdout_dated_inputs")
+    data.pop("manifest_sha256")
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    data["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+    path.write_bytes(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n")
+    legacy = reopen(tmp_path / "plain").manifest
+    assert legacy.holdout_dated_inputs is False and legacy.cas_procedure_version is None
+
+    # Editing cas_procedure_version without recomputing manifest_sha256 is caught as a hash mismatch.
+    tamper_path = with_cas.run_dir / MANIFEST_NAME
+    tamper_path.write_bytes(tamper_path.read_bytes().replace(b'"cas_procedure_version":1', b'"cas_procedure_version":2'))
+    with pytest.raises(EvidenceCorrupt) as mismatch:
+        reopen(tmp_path / "with_cas")
+    assert mismatch.value.code == "manifest_hash_mismatch"
+
+    # Unknown extra key alongside cas_procedure_version is invalid even with recomputed hash.
+    extra = make_store(tmp_path / "extra", holdout_dated_inputs=True, cas_procedure_version=1)
+    rewrite_manifest(extra.run_dir, extra_key="nope")
+    with pytest.raises(EvidenceCorrupt) as invalid:
+        reopen(tmp_path / "extra")
+    assert invalid.value.code == "manifest_invalid"
+
+
+@pytest.mark.parametrize("value", ["1", True, False, 0, -1, 1.5, None])
+def test_manifest_cas_procedure_version_rejects_invalid_values(tmp_path, value):
+    live = make_store(tmp_path, holdout_dated_inputs=True, cas_procedure_version=1)
+    rewrite_manifest(live.run_dir, cas_procedure_version=value)
+    with pytest.raises(EvidenceCorrupt) as opened:
+        reopen(tmp_path)
+    assert opened.value.code == "manifest_invalid"
+
+
+@pytest.mark.parametrize("value", ["1", True, False, 0, -1])
+def test_create_refuses_invalid_cas_procedure_version(tmp_path, value):
+    with pytest.raises(EvidenceRefused) as refused:
+        EvidenceStore.create(
+            tmp_path, run_id=RUN, run_class="plumbing", session_id=SESSION, hashes=HASHES,
+            cas_procedure_version=value,  # type: ignore[arg-type]
+        )
+    assert refused.value.code == "bad_cas_procedure_version" and not (tmp_path / RUN).exists()
+
+
 # --- 64-05 Task 2b: the quote pin on the intent, the VM build and the replay records ----------------------------------
 
 PIN = {
