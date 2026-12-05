@@ -549,12 +549,10 @@ Query: "{clean_query}"
             correlation_id=c_id
         ))
         
-        # SOTA 2026: Async Alpha Audit
-        async def delayed_alpha():
-            await asyncio.sleep(2) # Brief delay
-            db.calculate_agent_alpha(c_id)
-        
-        asyncio.create_task(delayed_alpha())
+        # Best-effort alpha audit. Resolve the analytics DB inside the task.
+        # `db` above exists only when the optional metrics read succeeded, so
+        # closing over it raised NameError on the background task.
+        asyncio.create_task(self.delayed_alpha(c_id))
 
         quick_actions = self.decision_engine._get_quick_actions(context)
         recommendation = await self._release_proposal(context, recommendation, c_id)
@@ -564,6 +562,38 @@ Query: "{clean_query}"
             "context": context,
             "quick_actions": quick_actions
         }
+
+    async def delayed_alpha(self, correlation_id: str) -> None:
+        """Record forward-return alpha for this run. Failures stay in the logs.
+
+        The analytics read earlier in ``run`` binds ``db`` only inside its own
+        ``try``. This task resolves the database itself and never raises into
+        the event loop.
+        """
+        if os.getenv("GROWIN_ANALYTICS_ENABLED", "false").lower() != "true":
+            return
+        await asyncio.sleep(2)
+        stage = "get_analytics_db"
+        try:
+            from analytics_db import get_analytics_db
+
+            analytics_db = get_analytics_db()
+            stage = "calculate_agent_alpha"
+            calculate = getattr(analytics_db, "calculate_agent_alpha", None)
+            if not callable(calculate):
+                logger.warning(
+                    "alpha_audit_skipped correlation_id=%s reason=calculate_agent_alpha_unavailable",
+                    correlation_id,
+                )
+                return
+            calculate(correlation_id)
+        except Exception as exc:
+            logger.warning(
+                "alpha_audit_failed correlation_id=%s stage=%s error_type=%s",
+                correlation_id,
+                stage,
+                type(exc).__name__,
+            )
 
     async def _run_specialist(self, agent: BaseAgent, input_data: Dict[str, Any], suppress_events: bool = False) -> AgentResponse:
         """Run a specialist with unified telemetry"""
