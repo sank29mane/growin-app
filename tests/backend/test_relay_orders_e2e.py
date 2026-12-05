@@ -17,6 +17,7 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -25,8 +26,10 @@ import india_limits_support as ils
 import relay_orders_support as ros
 from regime_testkit import bound_admit
 from brokers.breeze_gateway import cli as relay_cli
+from brokers.breeze_gateway.client import HDR_CONTRACT, HDR_REQUEST_ID, ORDERS_CONTRACT, RelayClient
 from brokers.breeze_gateway.errors import NoSession
 from brokers.breeze_gateway.orders import OrdersClient, match_vm_audit
+from brokers.breeze_gateway.token_store import MemoryTokenStore
 from execution import (
     AdmissionDecision,
     ApprovalConflict,
@@ -38,7 +41,7 @@ from execution import (
     OrderNotPlacedError,
 )
 from execution.approval import RelayChallengeRefused
-from execution.relay_dispatcher import RELAY_FORWARD_DISABLED, RelayDispatcher
+from execution.relay_dispatcher import OrderRelayMinter, RELAY_FORWARD_DISABLED, RelayDispatcher
 from execution.venue import (
     LIVE_DISABLED,
     PRICE_SOURCE_OPERATOR_RECORDED,
@@ -845,6 +848,25 @@ def run_cli(world, *argv):
     return code, out.getvalue()
 
 
+def _assert_cli_outputs_redacted(
+    state_out: str,
+    audit_out: str,
+    *,
+    token: str,
+    symbol: str = ros.SYMBOL,
+    limit_price: str = "100.00",
+    isin: str = "INE000A01012",
+    account: str = ros.SHADOW_ACCOUNT,
+    quantity: str = "10",
+) -> None:
+    """Assert order secrets never appear in CLI output, checking quantity as a standalone token."""
+
+    for text in (state_out, audit_out):
+        for secret in (symbol, limit_price, isin, token, account):
+            assert secret not in text
+        assert quantity not in text.split()
+
+
 @pytest.mark.asyncio
 async def test_cli_orders_state_and_audit_print_numbers_and_ids_only(world):
     pid = await prepared(world)
@@ -863,13 +885,105 @@ async def test_cli_orders_state_and_audit_print_numbers_and_ids_only(world):
     assert len(lines) == 2
     assert lines[0].startswith("seq 1 decision CHALLENGED intent_id i")
     assert lines[1].startswith("seq 2 decision VERIFIED_NOT_FORWARDED intent_id i")
-    for text in (state_out, audit_out):
-        for secret in (ros.SYMBOL, "100.00", "INE000A01012", world.token, ros.SHADOW_ACCOUNT, "10 "):
-            assert secret not in text
+    _assert_cli_outputs_redacted(state_out, audit_out, token=world.token)
     code, after = run_cli(world, "orders-audit", "--after-seq", "1")
     assert code == 0 and after.strip().splitlines()[0].startswith("seq 2 ")
     code, bad = run_cli(world, "orders-audit", "--after-seq", "-1")
     assert code != 0
+
+
+def test_cli_orders_state_and_audit_allow_hex_id_ending_in_10_and_reject_standalone_10():
+    """Pure CLI proof (no mint/approve/dispatch): trailing '10' in a hex ID passes, standalone '10' fails."""
+
+    colliding_id = OrderRelayMinter.intent_id_for("00000000-0000-4000-8000-000000000049")
+    assert colliding_id == "iac3d7b3d7216f9d1740228556d8496f73ad38510"
+    fake_token = "test-cli-readonly-token"
+    sha_ending_in_10 = "a" * 62 + "10"
+
+    def reply(payload: dict) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={
+                HDR_CONTRACT: ORDERS_CONTRACT,
+                HDR_REQUEST_ID: "0123456789abcdef",
+                "Cache-Control": "no-store",
+                "Content-Type": "application/json",
+            },
+            content=json.dumps(payload).encode("utf-8"),
+        )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == "/v1/orders/state":
+            return reply(
+                {
+                    "contract": ORDERS_CONTRACT,
+                    "kill": "enabled",
+                    "latches": [],
+                    "drawdown": "-0.10",
+                    "peak_date": "2026-10-21",
+                    "last_evaluated_session": "2026-10-21",
+                    "alerts_logged": 0,
+                }
+            )
+        if request.url.path == "/v1/orders/audit":
+            return reply(
+                {
+                    "contract": ORDERS_CONTRACT,
+                    "entries": [
+                        {
+                            "seq": 1,
+                            "entry_sha256": "b" * 64,
+                            "intent_id": colliding_id,
+                            "intent_sha256": sha_ending_in_10,
+                            "decision": "CHALLENGED",
+                            "codes": [],
+                        },
+                        {
+                            "seq": 2,
+                            "entry_sha256": "c" * 64,
+                            "intent_id": colliding_id,
+                            "intent_sha256": sha_ending_in_10,
+                            "decision": "VERIFIED_NOT_FORWARDED",
+                            "codes": [],
+                        },
+                    ],
+                }
+            )
+        raise AssertionError(f"unexpected read-only CLI request: {request.method} {request.url.path}")
+
+    store = MemoryTokenStore()
+    store.save(fake_token, datetime(2099, 1, 1, tzinfo=timezone.utc))
+
+    def fake_client() -> RelayClient:
+        return RelayClient(
+            http=httpx.Client(transport=httpx.MockTransport(handle), base_url="http://127.0.0.1:8443"),
+            token_store=store,
+        )
+
+    state_buf = io.StringIO()
+    assert relay_cli.main(["orders-state"], client_factory=fake_client, out=state_buf) == 0
+    state_out = state_buf.getvalue()
+
+    audit_buf = io.StringIO()
+    assert relay_cli.main(["orders-audit"], client_factory=fake_client, out=audit_buf) == 0
+    audit_out = audit_buf.getvalue()
+
+    assert colliding_id in audit_out
+    assert "10 " in audit_out
+    _assert_cli_outputs_redacted(state_out, audit_out, token=fake_token)
+
+    for leaked_state, leaked_audit in (
+        (f"{state_out}quantity 10\n", audit_out),
+        (state_out, f"{audit_out}seq 3 decision CHALLENGED quantity 10 codes none\n"),
+        (state_out, f"{audit_out}quantity 10\n"),
+    ):
+        with pytest.raises(AssertionError):
+            _assert_cli_outputs_redacted(leaked_state, leaked_audit, token=fake_token)
+
+    for leaked in (ros.SYMBOL, "100.00", "INE000A01012", fake_token, ros.SHADOW_ACCOUNT):
+        with pytest.raises(AssertionError):
+            _assert_cli_outputs_redacted(state_out, f"{audit_out}{leaked}\n", token=fake_token)
 
 
 # ------------------------------------------------------------------------- the routes
