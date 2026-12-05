@@ -150,6 +150,8 @@ EVALUATE_PARAMETERS: tuple[tuple[str, str], ...] = (
     ("kill_enabled", "KEYWORD_ONLY"),
     ("tick_reference", "KEYWORD_ONLY"),
     ("tick_table", "KEYWORD_ONLY"),
+    ("holidays", "KEYWORD_ONLY"),
+    ("special_sessions", "KEYWORD_ONLY"),
 )
 DATACLASS_FIELDS: Mapping[str, tuple[str, ...]] = {
     "Intent": (

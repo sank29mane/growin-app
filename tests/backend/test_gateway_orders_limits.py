@@ -511,6 +511,100 @@ def test_evaluate_answers_session_closed_on_a_holiday_for_an_otherwise_clean_buy
     assert "session_closed" not in run_case(case)
 
 
+def _buy_codes(
+    now_ist: str,
+    *,
+    holidays: tuple[date, ...] | None = None,
+    special_sessions: tuple[date, ...] | None = None,
+    tick_month: str | None = None,
+) -> tuple[str, ...]:
+    """One clean buy, with an optional calendar. ``None`` reads the packaged table."""
+    case = dict(next(c for c in CASES if c["name"] == "buy_ok"))
+    case["now_ist"] = now_ist
+    case["quote"] = dict(case["quote"], session_date=now_ist[:10])
+    if tick_month is not None:
+        case["tick_reference_month"] = tick_month
+    quote = _quote(case["quote"])
+    kwargs: dict = {}
+    if holidays is not None:
+        kwargs["holidays"] = holidays
+    if special_sessions is not None:
+        kwargs["special_sessions"] = special_sessions
+    return vm.evaluate(
+        vm.Limits.from_fields(LV["limits"]),
+        _flags(case["flags"]),
+        _account(case["account"]),
+        quote,
+        vm.to_ist(datetime.fromisoformat(now_ist)),
+        _intent(case["intent"]),
+        kill_enabled=True,
+        tick_reference=band_reference_for(case, quote),
+        **kwargs,
+    )
+
+
+def test_evaluate_uses_an_injected_calendar_and_ignores_the_packaged_table():
+    """An override closes a day the packaged table leaves open, and opens a day it
+    leaves closed, only when the injected table covers that year and the day is
+    not itself a holiday or a special session.
+
+    Dropping the holidays/special_sessions pass-through inside evaluate makes
+    the close and the 2027 open fail: both then follow the packaged table.
+    """
+    # Thursday 2026-10-08 is open in the packaged table.
+    assert _buy_codes("2026-10-08T10:00:00+05:30") == ()
+    assert _buy_codes(
+        "2026-10-08T10:00:00+05:30",
+        holidays=(date(2026, 10, 8),),
+        special_sessions=(),
+    ) == ("session_closed",)
+    # Thursday 2026-11-12 is open in the packaged table. A special session has no
+    # order hours, so the override closes it.
+    covering_2026 = (date(2026, 1, 26),)
+    assert _buy_codes(
+        "2026-11-12T10:00:00+05:30",
+        holidays=covering_2026,
+        special_sessions=(),
+        tick_month="2026-10-30",
+    ) == ()
+    assert _buy_codes(
+        "2026-11-12T10:00:00+05:30",
+        holidays=covering_2026,
+        special_sessions=(date(2026, 11, 12),),
+        tick_month="2026-10-30",
+    ) == ("session_closed",)
+    # Tuesday 2027-01-05 is closed by the packaged table (2026 only).
+    january = "2027-01-05T10:00:00+05:30"
+    assert _buy_codes(january, tick_month="2026-12-31") == ("session_closed",)
+    assert _buy_codes(
+        january,
+        holidays=(date(2027, 1, 26),),
+        special_sessions=(),
+        tick_month="2026-12-31",
+    ) == ()
+    assert _buy_codes(
+        january,
+        holidays=(date(2026, 1, 26),),
+        special_sessions=(),
+        tick_month="2026-12-31",
+    ) == ("session_closed",)
+    assert _buy_codes(
+        january,
+        holidays=(date(2027, 1, 5),),
+        special_sessions=(),
+        tick_month="2026-12-31",
+    ) == ("session_closed",)
+    assert _buy_codes(january, holidays=(), special_sessions=(), tick_month="2026-12-31") == (
+        "session_closed",
+    )
+    # A covering table does not open a weekend.
+    assert _buy_codes(
+        "2026-10-10T10:00:00+05:30",
+        holidays=covering_2026,
+        special_sessions=(),
+    ) == ("session_closed",)
+
+
 def test_limits_module_stands_alone_for_the_shadow_replay():
     # backend/shadow_india/vm_replay.py loads only limits, intent and challenge from a
     # recorded build. A limits.py that imports sessions would fail to load there.
