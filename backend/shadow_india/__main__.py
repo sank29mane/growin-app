@@ -1,6 +1,9 @@
 """Operator commands for the shadow runner: ``python -m shadow_india <command>``.
 
-``status`` reads the evidence of one run and builds no runtime. ``vm-replay`` (64-05 Task 2b) is the D-23 replay: it builds no
+``status`` reads the evidence of one run and builds no runtime. ``summary`` and ``inconclusive-monitor`` do the same and
+print the close report plus the D-30 window (64-04 Task 3). ``log-review`` appends one operator review.
+``verify-witness`` checks a pasted witness log against the chain. ``orders-check`` reads VM state and audit only.
+``vm-replay`` (64-05 Task 2b) is the D-23 replay: it builds no
 runtime, no relay link and no HTTP client, loads the limits only from ``--private-dir`` and writes only ``vm_replay`` and
 ``replay_defect`` records (and ``64-VM-REPLAY.md`` under ``--out-dir``, when given). ``open-run``, ``decide``, ``close`` and ``hand-flatten``
 build the production runtime (``runtime.production_runtime``: a read-only preflight, a relay activation with the VM key
@@ -26,25 +29,38 @@ file, with no runtime factory call.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import re
 import sys
+from dataclasses import asdict
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Collection, Optional, Sequence, TextIO
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence, TextIO
 
+from brokers.breeze_gateway.config import ConfigError
 from brokers.breeze_gateway.errors import RelayError
 
 from market_data.models import is_valid_isin
 from pilot_data.core import canonical_sha256
 from private_config.errors import PrivateConfigError
-from private_config.loader import load_workspace_config
+from private_config.loader import load_shadow_runtime_config, load_workspace_config
 from risk_india.rules import RiskConfigError
 from risk_india.state import StateUnreadable, limit_fields_from_config, read_state
 
-from . import policy, vm_codes, vm_replay
+from . import policy, reconcile, report, vm_codes, vm_replay
 from . import runtime as runtime_module
-from .evidence import EvidenceCorrupt, EvidenceError, EvidenceStore, read_records, validate_payload
+from .evidence import (
+    EvidenceCorrupt,
+    EvidenceError,
+    EvidenceRefused,
+    EvidenceStore,
+    read_records,
+    validate_payload,
+    verify_witness,
+)
 from .portfolio import PortfolioAborted, PortfolioError, ShadowPortfolio
 from .runtime import (
     NO_FORBIDDEN_SOURCE,  # noqa: F401 (re-exported: the CLI's public names)
@@ -87,6 +103,14 @@ class ReplayCommandRefused(Exception):
 
 class ReleaseRefused(Exception):
     """A release command refused from its arguments or a read-only read, before any runtime is built."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class OrdersCheckRefused(Exception):
+    """``orders-check`` refused from its arguments, before any relay call."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -160,6 +184,32 @@ def _parser() -> argparse.ArgumentParser:
     replay.add_argument(
         "--out-dir", default=None, help="only with --all: write 64-VM-REPLAY.md here (nothing is written without it)"
     )
+    for name in ("summary", "inconclusive-monitor", "log-review", "verify-witness"):
+        command = sub.add_parser(name)
+        command.add_argument("--root", required=True, help="evidence root (outside the repository)")
+        command.add_argument("--run-id", required=True)
+        command.add_argument("--session", required=True, type=_day, help="session date, YYYY-MM-DD")
+        command.add_argument(
+            "--private-dir", default=None,
+            help="private/ directory holding the india/ config files. Every command refuses without it "
+                 "(forbidden_literals_not_registered)",
+        )
+        if name == "inconclusive-monitor":
+            command.add_argument(
+                "--fail-on-stop", action="store_true",
+                help="exit 1 when a code is over the bar or an open review blocks decide",
+            )
+        if name == "log-review":
+            command.add_argument("--code", required=True, help="the inconclusive code this line clears")
+            command.add_argument("--line", required=True, help="operator review line (screened, then recorded)")
+        if name == "verify-witness":
+            command.add_argument("--log", required=True, help="witness log file the operator pasted heads into")
+    check = sub.add_parser("orders-check", help="read VM state and audit; no mint, authorize, halt or reset")
+    check.add_argument(
+        "--private-dir", default=None,
+        help="private/ directory holding the india/ config files (forbidden literals, runtime, the VM key id)",
+    )
+    check.add_argument("--after-seq", type=int, default=0, help="audit page after this seq; 0 reads every page")
     return parser
 
 
@@ -451,6 +501,216 @@ def _print(out: TextIO, payload: dict[str, Any]) -> None:
     out.write(json.dumps(payload, sort_keys=True, default=str) + "\n")
 
 
+def _json_ready(value: Any) -> Any:
+    """Decimals become plain strings. Tuples become lists so the JSON shape is stable."""
+
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, Mapping):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    return value
+
+
+def _open_store(
+    args: argparse.Namespace, forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]]
+) -> EvidenceStore:
+    return EvidenceStore.open(
+        args.root, run_id=args.run_id, session_id=session_id_for(args.session),
+        forbidden=_forbidden_literals(args, forbidden_source),
+    )
+
+
+def _monitor(records: Sequence[Mapping[str, Any]]) -> Any:
+    """The D-30 window. The library also prints each stop line; the command's stdout is the JSON."""
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        return reconcile.summary(records)
+
+
+def _review_cleared(records: Sequence[Mapping[str, Any]], required: Mapping[str, Any]) -> bool:
+    code = str(required.get("code") or "")
+    seq = int(required.get("seq") or 0)
+    for later in records:
+        if later.get("kind") != "operator_review" or int(later.get("seq") or 0) <= seq:
+            continue
+        if str(later.get("code") or "") != code:
+            continue
+        line = later.get("line")
+        if isinstance(line, str) and reconcile.review_accepts(code, line):
+            return True
+    return False
+
+
+def _open_review_codes(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    codes: list[str] = []
+    for record in records:
+        if record.get("kind") != "review_required" or _review_cleared(records, record):
+            continue
+        code = str(record.get("code") or "")
+        if code not in codes:
+            codes.append(code)
+    return codes
+
+
+def _summary_payload(
+    args: argparse.Namespace, forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]]
+) -> dict[str, Any]:
+    store = _open_store(args, forbidden_source)
+    records = store.records()
+    seq, head = store.head()
+    built = report.build_report(records, run_class=store.manifest.run_class, seq=seq, head=head)
+    monitor = _monitor(records)
+    body = _json_ready(asdict(built))
+    return {
+        "summary": body["summary"],
+        "header": body["header"],
+        "symbol_days": body["symbol_days"],
+        "attempts": body["attempts"],
+        "marks": body["marks"],
+        "account": body["account"],
+        "window_sessions": list(monitor.window_sessions),
+        "listed_decide_only": list(monitor.listed_decide_only),
+        "stop_lines": list(monitor.stop_lines),
+        "codes": _json_ready([asdict(row) for row in monitor.codes]),
+    }
+
+
+def _monitor_payload(
+    args: argparse.Namespace, forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]]
+) -> dict[str, Any]:
+    store = _open_store(args, forbidden_source)
+    records = store.records()
+    state = policy.run_state(store)
+    monitor = _monitor(records)
+    return {
+        "window_sessions": list(monitor.window_sessions),
+        "listed_decide_only": list(monitor.listed_decide_only),
+        "stop_lines": list(monitor.stop_lines),
+        "open_review_codes": _open_review_codes(records),
+        "blocked_for_decide": reconcile.refusal_for_decide(records) is not None or state.aborted,
+        "codes": _json_ready([asdict(row) for row in monitor.codes]),
+    }
+
+
+def _log_review_command(
+    args: argparse.Namespace, forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]]
+) -> dict[str, Any]:
+    store = _open_store(args, forbidden_source)
+    return dict(reconcile.log_review(store, args.code, args.line))
+
+
+def _relay_reader(args: argparse.Namespace) -> tuple[Any, Any]:
+    """The production read path: registered runtime config, then one relay activation. The caller closes the link."""
+
+    try:
+        runtime_cfg = load_shadow_runtime_config(args.private_dir)
+    except PrivateConfigError as error:
+        raise RuntimeRefused(f"runtime_config_refused:{error.code}") from None
+    link, loader, owned = runtime_module._link_and_loader(None, None)
+    try:
+        if loader is not None:
+            try:
+                loader()
+            except ConfigError as error:
+                raise RuntimeRefused(f"relay_config_refused:{error.code}") from None
+        client = runtime_module.activate_relay(link, runtime_cfg.vm_key_id)
+    except BaseException:
+        if owned:
+            link.close()
+        raise
+    return client, link if owned else None
+
+
+def _vm_state(client: Any) -> Any:
+    reader = getattr(client, "orders_state", None)
+    if not callable(reader):
+        reader = client.state
+    return reader()
+
+
+def _vm_audit(client: Any, after_seq: int) -> Sequence[Any]:
+    if after_seq:
+        return client.audit(after_seq)
+    return client.audit_all()
+
+
+def _decision_row(entry: Any) -> dict[str, Any]:
+    """Names, numbers, ids and codes. The raw audit body stays on the VM side of this command."""
+
+    if isinstance(entry, Mapping):
+        seq, decision, intent_id, codes = entry.get("seq"), entry.get("decision"), entry.get("intent_id"), entry.get("codes")
+    else:
+        seq, decision, intent_id, codes = entry.seq, entry.decision, entry.intent_id, entry.codes
+    if not isinstance(intent_id, str) or not intent_id:
+        intent_id = None
+    clean = [code for code in (codes or ()) if isinstance(code, str)]
+    return {
+        "seq": int(seq),
+        "decision": decision if isinstance(decision, str) else "",
+        "intent_id": intent_id,
+        "codes": clean,
+    }
+
+
+def _orders_view(client: Any, after_seq: int) -> dict[str, Any]:
+    state = _vm_state(client)
+    entries = tuple(_vm_audit(client, after_seq))
+    rows = [_decision_row(entry) for entry in entries]
+    latches = tuple(name for name in (getattr(state, "latches", ()) or ()) if isinstance(name, str))
+    halted = getattr(state, "halted", None)
+    if not isinstance(halted, bool):
+        halted = "halt" in latches or "mac_halt" in latches
+    mismatch = getattr(state, "account_mismatch", None)
+    if not isinstance(mismatch, bool):
+        mismatch = "account_mismatch" in latches
+    kill = getattr(state, "kill", None)
+    if kill not in ("blocked", "enabled"):
+        kill = "blocked"
+    return {
+        "kill": kill,
+        "halted": halted,
+        "account_mismatch": mismatch,
+        "audit_count": len(rows),
+        "latest_seq": max((row["seq"] for row in rows), default=0),
+        "decisions": rows,
+    }
+
+
+def _orders_check(
+    args: argparse.Namespace,
+    factory: Optional[Callable[[argparse.Namespace], Any]],
+    forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]],
+) -> dict[str, Any]:
+    _forbidden_literals(args, forbidden_source)
+    if isinstance(args.after_seq, bool) or not isinstance(args.after_seq, int) or args.after_seq < 0:
+        raise OrdersCheckRefused("after_seq_invalid")
+    link = None
+    try:
+        if factory is not None:
+            client = factory(args)
+        else:
+            client, link = _relay_reader(args)
+        return _orders_view(client, args.after_seq)
+    finally:
+        if link is not None:
+            link.close()
+
+
+def _verify_witness_command(
+    args: argparse.Namespace, forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]]
+) -> dict[str, Any]:
+    _open_store(args, forbidden_source)  # registered literals, then the chain, before the pasted log is trusted
+    path = Path(args.log)
+    try:
+        log_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise EvidenceRefused("witness_log_unreadable") from None
+    heads = verify_witness(args.root, args.run_id, log_text)
+    return {"verified": len(heads), "heads": [[seq, head] for seq, head in heads]}
+
+
 def _default_runtime(args: argparse.Namespace) -> Any:
     """The production builders, reached through the ``runtime`` module attribute so a test can replace either."""
 
@@ -465,6 +725,7 @@ def main(
     runtime_factory: Optional[Callable[[argparse.Namespace], Any]] = None,
     forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]] = None,
     latch_path_source: Optional[Callable[[argparse.Namespace], Any]] = None,
+    orders_client_factory: Optional[Callable[[argparse.Namespace], Any]] = None,
     out: Optional[TextIO] = None,
 ) -> int:
     out = out or sys.stdout
@@ -483,6 +744,24 @@ def main(
             return EXIT_OK
         if args.command == REPLAY_COMMAND:
             return _replay_command(args, forbidden_source, out)
+        if args.command == "summary":
+            _print(out, _summary_payload(args, forbidden_source))
+            return EXIT_OK
+        if args.command == "inconclusive-monitor":
+            payload = _monitor_payload(args, forbidden_source)
+            _print(out, payload)
+            if args.fail_on_stop and (payload["blocked_for_decide"] or payload["stop_lines"]):
+                return EXIT_REFUSED
+            return EXIT_OK
+        if args.command == "log-review":
+            _print(out, _log_review_command(args, forbidden_source))
+            return EXIT_OK
+        if args.command == "orders-check":
+            _print(out, _orders_check(args, orders_client_factory, forbidden_source))
+            return EXIT_OK
+        if args.command == "verify-witness":
+            _print(out, _verify_witness_command(args, forbidden_source))
+            return EXIT_OK
         if args.command == "status":
             store = EvidenceStore.open(
                 args.root, run_id=args.run_id, session_id=session_id_for(args.session),
@@ -512,7 +791,10 @@ def main(
             return EXIT_ABORTED if report.status == "aborted" else EXIT_OK
         if args.command == "close":
             closed = runner.close(args.session)
-            _print(out, {"outcome": closed.outcome, "released": closed.released, "witness": closed.witness})
+            _print(out, {
+                "outcome": closed.outcome, "released": closed.released, "witness": closed.witness,
+                "summary": closed.summary,
+            })
             return EXIT_ABORTED if closed.outcome == "aborted" else EXIT_OK
         if args.command == "hand-flatten":
             report = runner.hand_flatten(
@@ -536,7 +818,10 @@ def main(
     except PortfolioError as exc:
         _print(out, {"refused": exc.code})
         return EXIT_REFUSED
-    except (DecideRefused, OpenRunRefused, ReleaseRefused, ReplayCommandRefused, policy.PolicyError) as exc:
+    except (
+        DecideRefused, OpenRunRefused, ReleaseRefused, ReplayCommandRefused, OrdersCheckRefused,
+        reconcile.ReviewRefused, policy.PolicyError,
+    ) as exc:
         _print(out, {"refused": exc.code})
         return EXIT_ABORTED if exc.code == "run_aborted" else EXIT_REFUSED
     except policy.RunAborted:
