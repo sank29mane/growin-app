@@ -738,12 +738,50 @@ def _ast_names(node: ast.AST) -> set[str]:
     return names
 
 
+def _class_body_nodes(tree: ast.AST) -> list[ast.AST]:
+    """Class-body statements that run outside any function: assignments, annotation defaults, nested-class
+    headers and bodies, plus method decorators and default arguments (those evaluate at class-body time).
+    Function and lambda bodies stay separate units, found by ``_outermost_function_nodes``."""
+    found: list[ast.AST] = []
+
+    def take_function_header(node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        found.extend(node.decorator_list)
+        found.extend(node.args.defaults)
+        found.extend(default for default in node.args.kw_defaults if default is not None)
+
+    def take_class(node: ast.ClassDef) -> None:
+        found.extend(node.decorator_list)
+        found.extend(node.bases)
+        found.extend(keyword.value for keyword in node.keywords)
+        for stmt in node.body:
+            take_stmt(stmt)
+
+    def take_stmt(stmt: ast.AST) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            take_function_header(stmt)
+            return
+        if isinstance(stmt, ast.ClassDef):
+            take_class(stmt)
+            return
+        found.append(stmt)
+
+    roots = tree.body if isinstance(tree, ast.Module) else [tree]
+    for node in roots:
+        if isinstance(node, ast.ClassDef):
+            take_class(node)
+        elif isinstance(node, ast.stmt):
+            take_stmt(node)
+    return found
+
+
 def _units_of(target: Any) -> list[tuple[set[str], ast.AST, dict[str, Any]]]:
     """The code the CAS procedure fingerprint walks for one fingerprinted object, as (names read, syntax tree, globals).
 
     A module-level function is one unit. A class is read from its whole source, not from its members, so a property
     setter or deleter, a ``functools.cached_property``, a pydantic validator descriptor and a method of a nested class
-    are all walked; only the functions a framework attaches to the class at runtime (not in its source) are left out.
+    are all walked; class-body statements outside any function (pydantic ``Field(default_factory=...)``, annotation
+    defaults, nested-class headers) are walked too. Only the functions a framework attaches to the class at runtime
+    (not in its source) are left out.
     """
     if inspect.isfunction(target):
         tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
@@ -751,6 +789,7 @@ def _units_of(target: Any) -> list[tuple[set[str], ast.AST, dict[str, Any]]]:
     scope = vars(sys.modules[target.__module__])
     tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
     units = [(_ast_names(node), node, scope) for node in _outermost_function_nodes(tree)]
+    units += [(_ast_names(node), node, scope) for node in _class_body_nodes(tree)]
     return units + [unit for fn in _assigned_members(target) for unit in _units_of(fn)]
 
 
@@ -771,6 +810,18 @@ OWNER_CLASSES = (PilotDataStore, pd_models.SecurityMasterRow)
 READ_THROUGH = {"_sm", "_models", "store", "_store", "_core", "_pd_models"}
 
 
+def _repo_local_value(value: Any) -> bool:
+    """True when ``value`` is defined in this repo's backend, so a class-body read of it can drift without the
+    fingerprinted source changing. Third-party names such as pydantic ``Field`` are pinned by the class source hash."""
+    if isinstance(value, types.ModuleType):
+        return _repo_local(value)
+    module_name = getattr(value, "__module__", None)
+    if not isinstance(module_name, str):
+        return False
+    module = sys.modules.get(module_name)
+    return module is not None and _repo_local(module)
+
+
 def uncovered_dependencies() -> list[str]:
     """Globals and store or row methods that a fingerprinted callable reads but the fingerprint does not cover."""
     covered_attrs = {attr for _, _, attr in cs.FINGERPRINTED}
@@ -778,9 +829,15 @@ def uncovered_dependencies() -> list[str]:
     whole_classes = {getattr(owner, attr) for _, owner, attr in cs.FINGERPRINTED if inspect.isclass(getattr(owner, attr))}
     problems: list[str] = []
     for name, owner, attr in cs.FINGERPRINTED:
-        for names, _, module_globals in _units_of(getattr(owner, attr)):
+        target = getattr(owner, attr)
+        for names, tree, module_globals in _units_of(target):
             used = {n for n in names if n in module_globals and not n.startswith("__")
                     and not isinstance(module_globals[n], types.ModuleType)}
+            # Class-body units also see third-party constructors (Field, ConfigDict). Those cannot change impl_sha256
+            # without a source edit; only repo-local helpers are fingerprint gaps. Function units keep the original
+            # check: a module-level function's tree is the parsed Module, not a FunctionDef.
+            if inspect.isclass(target) and not isinstance(tree, _FUNCTION_NODES):
+                used = {n for n in used if _repo_local_value(module_globals[n])}
             problems += [f"{name}: global {n}" for n in sorted(used - covered)]
             for cls in OWNER_CLASSES:
                 for n in sorted(names):
@@ -1048,6 +1105,38 @@ def test_cas_procedure_fingerprint_walk_reads_a_lambda_in_a_class(monkeypatch: p
     """A lambda assigned in a class body is a function the walk reads: its module read is reported."""
     assert uncovered_module_attribute_reads() == []
     _fingerprint_only(monkeypatch, "test.Holder", _LambdaHolder)
+    assert uncovered_module_attribute_reads() == ["test.Holder: module read pd_core.utc_now"]
+
+
+def Field(*_args: Any, default_factory: Any = None, **_kwargs: Any) -> Any:
+    """Stand-in for pydantic Field: the class body evaluates default_factory at import time."""
+    return default_factory
+
+
+class _ClassBodyFieldHolder:
+    stamp = Field(default_factory=pd_core.utc_now)
+
+
+class _ClassBodyAnnotationHolder:
+    stamp: object = pd_core.utc_now()
+
+
+def test_cas_procedure_fingerprint_walk_reads_a_class_body_field_default_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#627 Opus r1: a class-body ``Field(default_factory=pd_core.x)`` is outside any function, so the walk must
+    still see the un-fingerprinted helper. Weakening the class-body walk lets this plant through."""
+    assert uncovered_module_attribute_reads() == []
+    _fingerprint_only(monkeypatch, "test.Holder", _ClassBodyFieldHolder)
+    assert uncovered_module_attribute_reads() == ["test.Holder: module read pd_core.utc_now"]
+
+
+def test_cas_procedure_fingerprint_walk_reads_a_class_body_annotation_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A class-level annotation default is also a class-body statement outside any function."""
+    assert uncovered_module_attribute_reads() == []
+    _fingerprint_only(monkeypatch, "test.Holder", _ClassBodyAnnotationHolder)
     assert uncovered_module_attribute_reads() == ["test.Holder: module read pd_core.utc_now"]
 
 
