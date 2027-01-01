@@ -1102,3 +1102,40 @@ async def test_a_returned_ack_carries_only_an_allow_list_of_order_fields(
         assert KEY_CANARY not in json.dumps(ack.raw) and "authorization" not in ack.raw
     finally:
         stack.close()
+
+
+@pytest.mark.asyncio
+async def test_safe_raw_drops_canary_secrets_placed_inside_allowed_fields(
+    tmp_path, private_config_dir, monkeypatch
+):
+    clock = FakeClock()
+    broker = FakeDemoBroker(clock)
+    canary = "CANARY_SECRET_IN_ALLOWED_FIELD"
+
+    def post(request):
+        body = Fixture("order_limit_200").body
+        body["status"] = canary
+        body["ticker"] = "OTHER_CANARY"
+        body["type"] = canary
+        body["createdAt"] = f"2026-10-07T09:31:12+00:00 {canary}"
+        body["quantity"] = canary
+        body["limitPrice"] = float("nan")
+        return httpx.Response(200, json=body)
+
+    stack = await start_practice_stack(
+        tmp_path, private_config_dir, monkeypatch, broker=broker, clock=clock,
+        handler=scripted(broker, post),
+    )
+    try:
+        intent = OrderIntent(
+            proposal_id="raw-canary-1", workspace="uk", account=PRACTICE_ACCOUNT,
+            broker="t212_practice", mode="PRACTICE", ticker="VODl_EQ", side="BUY",
+            quantity=Decimal("2"), order_type="LIMIT", limit_price=Decimal("50"),
+        )
+        ack = await stack.adapter.dispatch(intent)
+        serialized = json.dumps(ack.raw)
+        assert canary not in serialized
+        assert "OTHER_CANARY" not in serialized
+        assert ack.raw == {"id": 4400120001}
+    finally:
+        stack.close()

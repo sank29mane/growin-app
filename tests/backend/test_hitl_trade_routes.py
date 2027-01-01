@@ -208,6 +208,45 @@ async def test_signed_approval_dispatches_once_and_returns_the_broker_ack(signed
 
 
 @pytest.mark.asyncio
+async def test_signed_approval_response_strips_raw_canary_from_execution_details(signed_stack):
+    canary = "CANARY_SECRET_RAW_FIELD_9876"
+    ack = _ack("T212-CANARY").model_copy(update={"raw": {"status": canary, "ticker": canary}})
+    dispatcher = ScriptedDispatcher(ack)
+    signed_stack.install(dispatcher)
+    proposal = signed_stack.add_admitted_proposal()
+    pid = proposal["proposal_id"]
+
+    async with _client() as client:
+        challenge_id, signature = await _sign_challenge(client, signed_stack, pid)
+        response = await _complete(client, pid, challenge_id, signature)
+
+    assert response.status_code == 200
+    assert canary not in response.text
+    assert response.json()["execution_details"]["raw"] == {}
+
+
+@pytest.mark.asyncio
+async def test_approval_route_strips_unstripped_ack_raw_at_http_boundary(signed_stack, monkeypatch):
+    canary = "CANARY_UNSTRIPPED_RAW_BOUNDARY_4321"
+    ack = _ack("T212-BOUNDARY").model_copy(update={"raw": {"status": canary, "ticker": canary}})
+    signed_stack.install(ScriptedDispatcher(ack))
+    proposal = signed_stack.add_admitted_proposal()
+    pid = proposal["proposal_id"]
+
+    async def fake_approve_signed(*args, **kwargs):
+        return ack
+
+    monkeypatch.setattr(state.execution_service, "approve_signed", fake_approve_signed)
+    async with _client() as client:
+        challenge_id, signature = await _sign_challenge(client, signed_stack, pid)
+        response = await _complete(client, pid, challenge_id, signature)
+
+    assert response.status_code == 200
+    assert canary not in response.text
+    assert response.json()["execution_details"]["raw"] == {}
+
+
+@pytest.mark.asyncio
 async def test_concurrent_approvals_dispatch_only_once_and_replay_ack(signed_stack):
     """Former test_concurrent_approvals_dispatch_only_once_and_replay_ack."""
     started, release = asyncio.Event(), asyncio.Event()

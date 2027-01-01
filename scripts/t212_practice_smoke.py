@@ -52,6 +52,13 @@ HEALTHY_RECONCILE_CODES = frozenset(
     {"ADOPTED", "APPLIED", "UNCHANGED", "NOT_VISIBLE", "FILL_EVIDENCE_PENDING", "NO_MATCH", "NOT_RECONCILABLE"}
 )
 HEALTHY_POSITION_CHECKS = frozenset({"OK", "SKIPPED"})
+# Only genuinely non-terminal, still-open waiting outcomes (and fresh adoption of an
+# UNKNOWN order into a non-terminal, unfilled state such as ACKNOWLEDGED) may carry
+# position_check == "SKIPPED". FILL_EVIDENCE_PENDING is excluded because it can describe
+# an order already reported FILLED/CANCELLED at the broker whose fills are missing from
+# history. Every terminal state (FILLED, CANCELLED, REJECTED, FAILED, UNKNOWN),
+# PARTIALLY_FILLED, NOT_RECONCILABLE, APPLIED, and UNCHANGED must carry position_check == "OK".
+SKIP_ALLOWED_CODES = frozenset({"NOT_VISIBLE", "NO_MATCH", "ADOPTED"})
 STEP_ORDER = ("buy-1", "buy-2", "buy-3", "cancel", "buy-q1", "sell")
 
 PREPARE = "/api/t212-practice/preparations"
@@ -323,12 +330,18 @@ class Smoke:
             self.sleep(self.poll_seconds)
         return states
 
-    def _reconcile(self, proposal_id: str) -> dict[str, Any]:
+    def _reconcile(
+        self, proposal_id: str, *, check_terminal_positions: bool = False
+    ) -> dict[str, Any]:
         """Every reconcile goes through here, so every step is validated the same way."""
 
-        result = self._call(
-            "POST", RECONCILE, {"confirmation": "RECONCILE_T212_PRACTICE", "proposal_id": proposal_id}
-        )
+        payload: dict[str, Any] = {
+            "confirmation": "RECONCILE_T212_PRACTICE",
+            "proposal_id": proposal_id,
+        }
+        if check_terminal_positions:
+            payload["check_terminal_positions"] = True
+        result = self._call("POST", RECONCILE, payload)
         self._check_reconcile(proposal_id, result)
         return result
 
@@ -339,12 +352,21 @@ class Smoke:
         code = str(body.get("code"))
         # A reconcile response always carries position_check. A missing value means the answer is
         # not the shape we expect, which is an anomaly and not a silent SKIPPED.
+        state = str(body.get("state"))
         raw_position_check = body.get("position_check")
         position_check = "MISSING" if raw_position_check is None else str(raw_position_check)
         problems = []
         if code not in HEALTHY_RECONCILE_CODES:
             problems.append(f"{body.get('state')}/{code}")
-        if position_check not in HEALTHY_POSITION_CHECKS:
+        skip_allowed = (
+            state not in TERMINAL_STATES
+            and state != "PARTIALLY_FILLED"
+            and code in SKIP_ALLOWED_CODES
+        )
+        if skip_allowed:
+            if position_check not in HEALTHY_POSITION_CHECKS:
+                problems.append(f"position check {position_check}")
+        elif position_check != "OK":
             problems.append(f"position check {position_check}")
         if not problems:
             return
@@ -402,6 +424,10 @@ class Smoke:
         record["result"] = str(result.get("state"))
         record["reconciles"] = [f"{result.get('state')}/{result.get('code')}"]
         self.evidence.save()
+        if result.get("code") == "FILL_EVIDENCE_PENDING":
+            raise SmokeError(
+                f"a far buy cannot proceed with FILL_EVIDENCE_PENDING ({record['result']}). Stopped."
+            )
         return record["result"]
 
     def cancel_one(self) -> dict[str, Any]:
@@ -453,7 +479,9 @@ class Smoke:
         q1 = self.evidence.step_for("buy-q1")
         if q1 is None or not q1.get("proposal_id"):
             raise SmokeError("there is no Q1 buy to sell")
-        state = str(self._reconcile(q1["proposal_id"]).get("state"))
+        state = str(
+            self._reconcile(q1["proposal_id"], check_terminal_positions=True).get("state")
+        )
         if state != "FILLED":
             raise SmokeError("the Q1 position is not reconciled as filled; the sell is refused")
         ticker = q1["ticker"]

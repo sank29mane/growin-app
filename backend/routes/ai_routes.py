@@ -343,8 +343,15 @@ async def complete_trade_approval(request: SignedApprovalRequest):
                 else f"{state.execution_mode.capitalize()} trade acknowledged by {ack.broker}."
             )
         ),
-        "execution_details": ack.model_dump(mode="json"),
+        "execution_details": _safe_execution_details(ack),
     }
+
+
+def _safe_execution_details(ack) -> dict:
+    """Strip broker raw payload from outbound approval responses (matches ledger)."""
+    details = ack.model_dump(mode="json")
+    details["raw"] = {}
+    return details
 
 
 @router.post("/trade/requote/uat/verify")
@@ -396,7 +403,7 @@ async def approve_trade(request: TradeApprovalRequest):
         return {
             "status": "success",
             "message": f"Trade for {proposal['ticker']} acknowledged by {ack.broker}.",
-            "execution_details": ack.model_dump(mode="json"),
+            "execution_details": _safe_execution_details(ack),
         }
     except WorkspaceMismatch:
         raise HTTPException(status_code=409, detail=WORKSPACE_MISMATCH_DETAIL)

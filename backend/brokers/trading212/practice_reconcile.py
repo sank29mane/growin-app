@@ -56,6 +56,7 @@ MAX_HISTORY_PAGES = 30
 FILL_VALUE_TOLERANCE = Decimal("0.10")
 
 _OPEN_STATUSES = frozenset({"LOCAL", "UNCONFIRMED", "CONFIRMED", "NEW", "CANCELLING"})
+_TERMINAL_STATUSES = frozenset({"FILLED", "CANCELLED", "REJECTED"})
 _RECONCILABLE = frozenset({"ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"})
 
 
@@ -104,6 +105,35 @@ def _decimal(value: Any) -> Optional[Decimal]:
     # 2.0 and 2 are one quantity; 2E+1 is 20. Keep the stored text plain.
     parsed = parsed.normalize()
     return parsed.quantize(Decimal(1)) if parsed.as_tuple().exponent > 0 else parsed
+
+
+def _broker_decimal(value: Any) -> Optional[Decimal]:
+    """Parse a JSON number from broker payloads; reject bool, str, None, NaN, and Inf."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not parsed.is_finite():
+        return None
+    parsed = parsed.normalize()
+    return parsed.quantize(Decimal(1)) if parsed.as_tuple().exponent > 0 else parsed
+
+
+def _broker_signed_quantity(order: Mapping[str, Any]) -> Optional[Decimal]:
+    """Signed quantity using strict JSON numeric parsing for untrusted broker payloads."""
+    quantity = _broker_decimal(order.get("quantity"))
+    if quantity is None or quantity == 0:
+        return None
+    side = order.get("side")
+    if side == "BUY":
+        return quantity if quantity > 0 else None
+    if side == "SELL":
+        return -abs(quantity)
+    if side is None:
+        return quantity
+    return None
 
 
 def _epoch(value: Any) -> Optional[float]:
@@ -187,6 +217,9 @@ class PracticeReconciler:
             return None
         if not isinstance(body, Mapping):
             raise ReconcileRefused("READ_INVALID")
+        returned_id = _int_id(body.get("id"))
+        if returned_id is None or str(returned_id) != str(order_id):
+            raise ReconcileRefused("ORDER_ID_MISMATCH")
         return body
 
     async def _pending_list(self) -> list[Mapping[str, Any]]:
@@ -220,13 +253,20 @@ class PracticeReconciler:
 
     # --- entry point -----------------------------------------------------------
 
-    async def reconcile(self, proposal_id: str) -> ReconcileResult:
+    async def reconcile(
+        self, proposal_id: str, *, check_terminal_positions: bool = False
+    ) -> ReconcileResult:
         order = self._ledger.get_order(proposal_id)
         if order is None:
             raise ReconcileRefused("ORDER_NOT_FOUND")
         before = order.state
         if before not in _RECONCILABLE:
-            return ReconcileResult(proposal_id, before, before, "NOT_RECONCILABLE")
+            result = ReconcileResult(proposal_id, before, before, "NOT_RECONCILABLE")
+            if check_terminal_positions and before in _TERMINAL_STATUSES:
+                if str(order.intent.get("account")) != self._binding.account_id:
+                    raise ReconcileRefused("ACCOUNT_BINDING_MISMATCH")
+                return await self._with_position_check(result, order)
+            return result
         if str(order.intent.get("account")) != self._binding.account_id:
             raise ReconcileRefused("ACCOUNT_BINDING_MISMATCH")
         admission = self._ledger.get_admission(proposal_id)
@@ -261,6 +301,38 @@ class PracticeReconciler:
         history = await self._history(ticker)
         return self._apply(order, before, broker_id, pending, history)
 
+    def _validate_order_identity(
+        self, order: Any, broker_id: str, order_obj: Mapping[str, Any]
+    ) -> Optional[str]:
+        returned_id = _int_id(order_obj.get("id"))
+        if returned_id is None or str(returned_id) != broker_id:
+            return "ORDER_ID_MISMATCH"
+        expected_ticker = order.intent.get("ticker")
+        if "ticker" in order_obj:
+            if not isinstance(order_obj["ticker"], str) or order_obj["ticker"] != expected_ticker:
+                return "ORDER_IDENTITY_MISMATCH"
+        if "instrument" in order_obj:
+            instrument = order_obj["instrument"]
+            if not isinstance(instrument, Mapping):
+                return "ORDER_IDENTITY_MISMATCH"
+            if "ticker" in instrument and instrument["ticker"] != expected_ticker:
+                return "ORDER_IDENTITY_MISMATCH"
+        expected_side = str(order.intent.get("side"))
+        if "side" in order_obj:
+            if not isinstance(order_obj["side"], str) or order_obj["side"] != expected_side:
+                return "ORDER_IDENTITY_MISMATCH"
+        if "quantity" in order_obj:
+            parsed_qty = _broker_decimal(order_obj["quantity"])
+            if parsed_qty is None or parsed_qty == 0:
+                return "ORDER_QUANTITY_INVALID"
+            expected_qty = Decimal(str(order.intent["quantity"]))
+            expected_signed = (
+                -expected_qty if expected_side == OrderSide.SELL.value else expected_qty
+            )
+            if _broker_signed_quantity(order_obj) != expected_signed:
+                return "ORDER_IDENTITY_MISMATCH"
+        return None
+
     def _apply(
         self,
         order: Any,
@@ -275,8 +347,17 @@ class PracticeReconciler:
         mine = [
             item
             for item in history
-            if isinstance(item.get("order"), Mapping) and str(item["order"].get("id")) == broker_id
+            if isinstance(item.get("order"), Mapping)
+            and (item_id := _int_id(item["order"].get("id"))) is not None
+            and str(item_id) == broker_id
         ]
+        for item in mine:
+            identity_error = self._validate_order_identity(order, broker_id, item["order"])
+            if identity_error is not None:
+                return self._anomaly(order, before, broker_id, identity_error)
+            raw_fill = item.get("fill")
+            if raw_fill is not None and not isinstance(raw_fill, Mapping):
+                return self._anomaly(order, before, broker_id, "FILL_INVALID")
         fills = [item["fill"] for item in mine if isinstance(item.get("fill"), Mapping)]
         order_obj: Optional[Mapping[str, Any]] = pending
         if order_obj is None and mine:
@@ -286,13 +367,19 @@ class PracticeReconciler:
             # history (fill-to-history delay) and otherwise leave the order as it is.
             return ReconcileResult(proposal_id, before, before, "NOT_VISIBLE", broker_id)
 
+        identity_error = self._validate_order_identity(order, broker_id, order_obj)
+        if identity_error is not None:
+            return self._anomaly(order, before, broker_id, identity_error)
+
         status = order_obj.get("status")
-        ordered = _decimal(order_obj.get("quantity"))
+        if not isinstance(status, str) or not status:
+            return self._anomaly(order, before, broker_id, "STATUS_INVALID")
+        ordered = _broker_decimal(order_obj.get("quantity"))
         cumulative_qty = Decimal("0")
         cumulative_notional = Decimal("0")
         for fill in fills:
-            qty = _decimal(fill.get("quantity"))
-            price = _decimal(fill.get("price"))
+            qty = _broker_decimal(fill.get("quantity"))
+            price = _broker_decimal(fill.get("price"))
             if qty is None or price is None or qty <= 0 or price <= 0:
                 return self._anomaly(order, before, broker_id, "FILL_INVALID")
             scale = self._price_scale(order_obj)
@@ -300,24 +387,56 @@ class PracticeReconciler:
                 return self._anomaly(order, before, broker_id, "CURRENCY_NOT_SUPPORTED")
             value = qty * price / scale
             wallet = fill.get("walletImpact")
-            net = _decimal(wallet.get("netValue")) if isinstance(wallet, Mapping) else None
+            if wallet is not None:
+                if not isinstance(wallet, Mapping):
+                    return self._anomaly(order, before, broker_id, "FILL_INVALID")
+                if "netValue" in wallet and wallet["netValue"] is not None:
+                    net = _broker_decimal(wallet["netValue"])
+                    if net is None:
+                        return self._anomaly(order, before, broker_id, "FILL_INVALID")
+                else:
+                    net = None
+            else:
+                net = None
             if net is not None and net != 0:
                 if abs(value - abs(net)) > abs(net) * FILL_VALUE_TOLERANCE:
                     return self._anomaly(order, before, broker_id, "FILL_VALUE_MISMATCH")
             cumulative_qty += qty
             cumulative_notional += value
-        reported_filled = _decimal(order_obj.get("filledQuantity")) or Decimal("0")
+        raw_filled = order_obj.get("filledQuantity")
+        if raw_filled is None:
+            if status in _TERMINAL_STATUSES or status == "PARTIALLY_FILLED":
+                return self._anomaly(order, before, broker_id, "FILLED_QUANTITY_INVALID")
+            reported_filled = Decimal("0")
+        else:
+            reported_filled = _broker_decimal(raw_filled)
+            if reported_filled is None or reported_filled < 0:
+                return self._anomaly(order, before, broker_id, "FILLED_QUANTITY_INVALID")
         if status == "FILLED":
             if ordered is None or ordered == 0:
                 return self._anomaly(order, before, broker_id, "ORDER_QUANTITY_INVALID")
-            if cumulative_qty > abs(ordered):
+            if cumulative_qty > abs(ordered) or reported_filled > abs(ordered):
                 return self._anomaly(order, before, broker_id, "FILL_EXCEEDS_ORDER")
-            if cumulative_qty < abs(ordered):
+            if cumulative_qty < abs(ordered) or reported_filled > cumulative_qty:
                 # Filled, but its fills are not in history yet (A7): wait, never guess.
                 return ReconcileResult(
                     proposal_id, before, before, "FILL_EVIDENCE_PENDING", broker_id
                 )
-        elif status == "PARTIALLY_FILLED" and reported_filled > cumulative_qty:
+            if cumulative_qty != reported_filled:
+                return self._anomaly(order, before, broker_id, "FILL_EVIDENCE_MISMATCH")
+        elif status in _TERMINAL_STATUSES:
+            if ordered is not None and ordered != 0 and (
+                cumulative_qty > abs(ordered) or reported_filled > abs(ordered)
+            ):
+                return self._anomaly(order, before, broker_id, "FILL_EXCEEDS_ORDER")
+            if reported_filled > cumulative_qty:
+                # Terminal with reported fills not yet in history: wait, keep reservation intact.
+                return ReconcileResult(
+                    proposal_id, before, before, "FILL_EVIDENCE_PENDING", broker_id
+                )
+            if cumulative_qty != reported_filled:
+                return self._anomaly(order, before, broker_id, "FILL_EVIDENCE_MISMATCH")
+        elif reported_filled > cumulative_qty:
             return ReconcileResult(proposal_id, before, before, "FILL_EVIDENCE_PENDING", broker_id)
 
         target = self._map_status(status, cumulative_qty, ordered)
@@ -501,33 +620,89 @@ class PracticeReconciler:
 
     # --- cross-check ----------------------------------------------------------------
 
-    async def _with_position_check(self, result: ReconcileResult, order: Any) -> ReconcileResult:
-        ticker = str(order.intent["ticker"])
+    def _record_anomaly(self, proposal_id: str, code: str) -> None:
         try:
-            body = await self._get_json("/equity/positions", params={"ticker": ticker})
+            self._ledger.record_audit_event(
+                proposal_id, "RECONCILIATION_ANOMALY", {"code": code}
+            )
+        except LedgerError:
+            pass
+
+    async def _check_account_summary(self) -> Optional[str]:
+        from .practice_dispatcher import validate_account_summary
+
+        try:
+            summary = await self._get_json("/equity/account/summary")
         except ReconcileRefused:
+            return "ACCOUNT_CHECK_FAILED"
+        if summary is None:
+            return "ACCOUNT_CHECK_FAILED"
+        err = validate_account_summary(summary, self._binding)
+        if err is not None:
+            if err in {"PIN_ACCOUNT_MISMATCH", "PIN_CURRENCY_MISMATCH"}:
+                return "ACCOUNT_MISMATCH"
+            return "ACCOUNT_CHECK_FAILED"
+        return None
+
+    async def _with_position_check(self, result: ReconcileResult, order: Any) -> ReconcileResult:
+        account_error = await self._check_account_summary()
+        if account_error is not None:
+            self._record_anomaly(order.proposal_id, account_error)
+            return self._with(result, account_error)
+        try:
+            body = await self._get_json("/equity/positions")
+        except ReconcileRefused:
+            self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
             return self._with(result, "POSITION_CHECK_FAILED")
         if not isinstance(body, list):
+            self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
             return self._with(result, "POSITION_CHECK_FAILED")
-        broker_quantity = Decimal("0")
+        seen_tickers: set[str] = set()
+        broker_map: dict[str, Decimal] = {}
         for item in body:
-            instrument = item.get("instrument") if isinstance(item, Mapping) else None
-            if isinstance(instrument, Mapping) and instrument.get("ticker") == ticker:
-                broker_quantity = _decimal(item.get("quantity")) or Decimal("0")
-        held = self._ledger.get_paper_position(
-            self._binding.account_id,
-            self._binding.currency,
-            ticker,
-            workspace=self._ledger.workspace,
-        )
-        ledger_quantity = Decimal(held["quantity"]) if held else Decimal("0")
-        if broker_quantity < ledger_quantity:
-            try:
-                self._ledger.record_audit_event(
-                    order.proposal_id, "RECONCILIATION_ANOMALY", {"code": "POSITION_MISMATCH"}
-                )
-            except LedgerError:
-                pass
+            if not isinstance(item, Mapping):
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            instrument = item.get("instrument")
+            if not isinstance(instrument, Mapping):
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            item_ticker = instrument.get("ticker")
+            if (
+                not isinstance(item_ticker, str)
+                or not item_ticker
+                or item_ticker != item_ticker.strip()
+            ):
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            if item_ticker in seen_tickers:
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            seen_tickers.add(item_ticker)
+            parsed_qty = _broker_decimal(item.get("quantity"))
+            if parsed_qty is None or parsed_qty < 0:
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            if parsed_qty > 0:
+                broker_map[item_ticker] = parsed_qty
+        try:
+            ledger_rows = self._ledger.list_paper_positions(
+                self._binding.account_id,
+                self._binding.currency,
+                workspace=self._ledger.workspace,
+            )
+            ledger_map: dict[str, Decimal] = {}
+            for held_ticker, row in ledger_rows.items():
+                held_qty = _decimal(row["quantity"])
+                if held_qty is None or held_qty < 0:
+                    raise InvalidOperation("invalid ledger quantity")
+                if held_qty > 0:
+                    ledger_map[held_ticker] = held_qty
+        except (LedgerError, InvalidOperation, KeyError, TypeError):
+            self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+            return self._with(result, "POSITION_CHECK_FAILED")
+        if broker_map != ledger_map:
+            self._record_anomaly(order.proposal_id, "POSITION_MISMATCH")
             return self._with(result, "POSITION_MISMATCH")
         return self._with(result, "OK")
 

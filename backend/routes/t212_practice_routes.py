@@ -24,6 +24,7 @@ class PracticeReconcileRequest(BaseModel):
 
     confirmation: Literal["RECONCILE_T212_PRACTICE"]
     proposal_id: str = Field(..., min_length=1, max_length=96)
+    check_terminal_positions: bool = Field(default=False, strict=True)
 
 
 class PracticeCancelRequest(BaseModel):
@@ -90,7 +91,12 @@ async def reconcile_practice_order(payload: PracticeReconcileRequest, request: R
 
     adapter = _adapter()
     try:
-        result = await adapter.reconciler.reconcile(payload.proposal_id)
+        if payload.check_terminal_positions:
+            result = await adapter.reconciler.reconcile(
+                payload.proposal_id, check_terminal_positions=True
+            )
+        else:
+            result = await adapter.reconciler.reconcile(payload.proposal_id)
     except ReconcileRefused as exc:
         raise HTTPException(
             status_code=409, detail={"code": exc.code, "message": "reconcile refused"}

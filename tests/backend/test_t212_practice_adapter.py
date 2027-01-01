@@ -88,11 +88,12 @@ async def test_tracer_signed_practice_buy_is_sent_once_and_reconciled_to_filled(
         assert body["cumulative_quantity"] == "2"
         assert body["position_check"] == "OK"
 
-        # Pending, then history, then positions: the D-17 order, all GETs.
+        # Pending, then history, then account summary, then positions: the D-17 order, all GETs.
         order = [(r.method, r.url.path.removeprefix("/api/v0")) for r in stack.broker.requests[before:]]
         assert order == [
             ("GET", "/equity/orders/7000001"),
             ("GET", "/equity/history/orders"),
+            ("GET", "/equity/account/summary"),
             ("GET", "/equity/positions"),
         ]
         assert len(stack.broker.posts) == 1, "reconcile never places an order"
