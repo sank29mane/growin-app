@@ -60,7 +60,10 @@ _SESSION_HEAD = re.compile(r"^###\s+Session\s+(\d+)\s*:\s*(.+?)\s*$", re.MULTILI
 _RESULT_LINE = re.compile(r"^\s*(?:[-*]\s*)?RESULT\b[:\s]+(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
 _RATIO_LINE = re.compile(r"\bratio\s+([0-9]+(?:\.[0-9]+)?|none)\b", re.IGNORECASE)
 _ROWS_LINE = re.compile(r"\brows\s+(\d+|unknown)\b", re.IGNORECASE)
-_HEADING_RE = re.compile(r"(?m)^#+\s+[^\n]*$")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*))?$")
+_INDENTED_ATX_RE = re.compile(r"^(?: {4,}| {0,3}\t[ \t]*)#{1,6}(?:[ \t]+(.*))?$")
+_SETEXT_TEXT_RE = re.compile(r"^ {0,3}\S.*$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 _PRE_CLOSE_HEADING_RE = re.compile(r"\bpre[- ]close\b", re.IGNORECASE)
 _POST_CLOSE_HEADING_RE = re.compile(r"\bpost[- ]close\b", re.IGNORECASE)
 
@@ -530,12 +533,47 @@ def _check_qp2b(
     return version, entry.spec_sha256, entry.impl_sha256, entry.u24_status, str(entry.u24_evidence_ref), log
 
 
+def _strip_atx_closing_hashes(raw: str) -> str:
+    return re.sub(r"(?:^|[ \t]+)#+$", "", raw.strip()).strip()
+
+
+def _extract_headings(probe_text: str) -> list[tuple[str, int, int]]:
+    lines = probe_text.splitlines()
+    headings: list[tuple[str, int, int]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        atx = _ATX_HEADING_RE.match(line)
+        if atx is not None:
+            title = _strip_atx_closing_hashes(atx.group(1) or "")
+            headings.append((title, i, i + 1))
+            i += 1
+            continue
+        indented_atx = _INDENTED_ATX_RE.match(line)
+        if indented_atx is not None:
+            title = _strip_atx_closing_hashes(indented_atx.group(1) or "")
+            if _PRE_CLOSE_HEADING_RE.search(title) or _POST_CLOSE_HEADING_RE.search(title):
+                headings.append((title, i, i + 1))
+            i += 1
+            continue
+        if (
+            i + 1 < len(lines)
+            and _SETEXT_TEXT_RE.match(line) is not None
+            and _SETEXT_UNDERLINE_RE.match(lines[i + 1]) is not None
+        ):
+            headings.append((line.strip(), i, i + 2))
+            i += 2
+            continue
+        i += 1
+    return headings
+
+
 def _probe_sections(probe_text: str) -> tuple[str, str]:
-    headings = list(_HEADING_RE.finditer(probe_text))
+    lines = probe_text.splitlines()
+    headings = _extract_headings(probe_text)
     pre_indices: list[int] = []
     post_indices: list[int] = []
-    for idx, match in enumerate(headings):
-        heading = match.group(0)
+    for idx, (heading, _start, _end) in enumerate(headings):
         is_pre = bool(_PRE_CLOSE_HEADING_RE.search(heading))
         is_post = bool(_POST_CLOSE_HEADING_RE.search(heading))
         if is_pre and is_post:
@@ -550,9 +588,9 @@ def _probe_sections(probe_text: str) -> tuple[str, str]:
         raise QualifyRefused("QP_2_NOT_MET", field="post_close")
 
     def _slice(idx: int) -> str:
-        start = headings[idx].end()
-        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(probe_text)
-        return probe_text[start:end]
+        start = headings[idx][2]
+        end = headings[idx + 1][1] if idx + 1 < len(headings) else len(lines)
+        return "\n".join(lines[start:end])
 
     pre_sec = _slice(pre_indices[0])
     post_sec = _slice(post_indices[0])

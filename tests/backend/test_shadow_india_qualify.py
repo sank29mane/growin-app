@@ -752,6 +752,70 @@ def test_qp2_duplicate_or_ambiguous_headings_and_trailing_section_refuse(tmp_pat
         assert caught.value.field == expected_field, name
 
 
+def test_qp2_empty_post_close_followed_by_indented_atx_heading_refuses(tmp_path):
+    """terra-r3-1: indented ATX heading (0..3 leading spaces) terminates an empty post-close section."""
+    probe = (
+        "# pre-close\n"
+        "RESULT PASS\n"
+        "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+        "## post-close\n\n"
+        "  ## notes\n"
+        "RESULT PASS\n"
+        "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n"
+    )
+    path = write_registration(tmp_path, probe=probe)
+    with pytest.raises(QualifyRefused) as caught:
+        verify(path)
+    assert caught.value.code == "QP_2_NOT_MET"
+    assert caught.value.field == "post_close"
+
+
+def test_qp2_empty_post_close_followed_by_setext_heading_refuses(tmp_path):
+    """terra-r3-1: setext heading (----- or =====) terminates an empty post-close section."""
+    for name, underline in (("dashes", "-----"), ("equals", "=====")):
+        probe = (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n\n"
+            f"notes\n{underline}\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n"
+        )
+        path = write_registration(tmp_path / name, probe=probe)
+        with pytest.raises(QualifyRefused) as caught:
+            verify(path)
+        assert caught.value.code == "QP_2_NOT_MET", name
+        assert caught.value.field == "post_close", name
+
+
+def test_qp2_indented_duplicate_pre_close_heading_refuses(tmp_path):
+    """terra-r3-1: indented ATX duplicate pre-close heading is caught by duplicate detection."""
+    probe = (
+        "## pre-close\n"
+        "RESULT PASS\n"
+        "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+        "## post-close\n"
+        "RESULT PASS\n"
+        "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n"
+        "  ## pre-close\n"
+        "RESULT PASS\n"
+        "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+    )
+    path = write_registration(tmp_path, probe=probe)
+    with pytest.raises(QualifyRefused) as caught:
+        verify(path)
+    assert caught.value.code == "QP_2_NOT_MET"
+    assert caught.value.field == "pre_close"
+
+
+def test_qp2_valid_pre_and_post_close_probe_passes(tmp_path):
+    """terra-r3-1: normal valid pre-close and post-close probe still passes."""
+    path = write_registration(tmp_path, probe=probe_text())
+    verified = verify(path)
+    assert verified.cas_procedure_version == 1
+
+
 def test_start_run_partial_init_crash_leaves_no_wedged_dir_and_retries_cleanly(tmp_path, monkeypatch):
     """terra-r1-6: atomic staging avoids wedging run_id after mid-init crash and cleans stale staging dirs."""
     path = write_registration(tmp_path)
