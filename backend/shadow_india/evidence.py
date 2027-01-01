@@ -214,6 +214,18 @@ SCHEMAS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     "run_start": (
         {"run_start_session": "date", "audit_base_seq": "int", "audit_base_sha256": "sha", "window_start": "date"}, {}
     ),
+    "qualifying_start": (
+        {
+            "coverage_registration_sha256": "sha",
+            "cas_procedure_version": "int",
+            "spec_sha256": "sha",
+            "impl_sha256": "sha",
+            "params_sha256": "sha",
+            "dataset_sha256": "sha",
+            "schedule_sha256": "sha",
+        },
+        {"schedule_version": "text", "sizing_note": "text"},
+    ),
     "vm_intent": ({"intent_id": "id", "vm_intent_id": "id", "vm_intent_sha256": "sha"}, {}),
     # 64-05 Task 2b: the VM build the Mac saw this session, and the nine-key limits hash it mints with (the replay needs
     # both). ``digest`` is recomputed by the writer; this validator checks shape only.

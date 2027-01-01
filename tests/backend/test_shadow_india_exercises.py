@@ -18,7 +18,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-import pkgutil
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -30,7 +29,6 @@ from typing import Any
 
 import pytest
 
-import shadow_india
 import shadow_india.runner as runner_module
 import test_shadow_india_runner as rt
 import relay_orders_support as ros
@@ -218,10 +216,114 @@ def test_evidence_is_labelled_offline_exercise(make_exercise):
     assert labelled and {row["run_class"] for row in labelled} == {"offline_exercise"}
 
 
-def test_acceptance_refuses_any_offline_exercise_record_inside_a_counted_run():
-    modules = {module.name for module in pkgutil.iter_modules(shadow_india.__path__)}
-    assert not [name for name in modules if "accept" in name], "64-05 acceptance landed: replace this skip with the row"
-    pytest.skip("needs 64-05 acceptance")
+def test_acceptance_refuses_any_offline_exercise_record_inside_a_counted_run(make_exercise, tmp_path, monkeypatch):
+    """Real ``offline_exercise`` run and a qualifying run carrying an ``offline_exercise`` record
+    are both rejected (defense-in-depth at both ``EvidenceStore`` and ``acceptance.evaluate_acceptance``)."""
+
+    import hashlib
+    from shadow_india import acceptance as acceptance_module
+    import test_shadow_india_qualify as qt
+
+    ex = make_exercise(run_class="offline_exercise", entries=("AAA",))
+    teach_the_vm_the_names(ex, "AAA")
+    assert ex.decide().status == "done"
+    assert ex.runner.close(S).outcome == "ok"
+    registration = qt.write_registration(tmp_path / "reg_wrap")
+    witness_offline = tmp_path / "witness_offline.md"
+    witness_offline.write_text(ex.evidence.witness_line() + "\n", encoding="utf-8")
+    offline_result = acceptance_module.evaluate_acceptance(
+        root=ex.world.root,
+        run_id=ex.evidence.manifest.run_id,
+        registration_path=registration,
+        witness_log_path=witness_offline,
+        ledger_path=tmp_path / "missing.sqlite3",
+        cas_root=tmp_path / "cas",
+        **qt.checkers(),
+    )
+    assert offline_result.verdict == "NOT PASS"
+    assert "offline_exercise_in_counted_run" in offline_result.defects
+    assert "run_class_not_qualifying" in offline_result.defects
+    assert offline_result.qualifying_sessions == ()
+
+    # Mixed chain: EvidenceStore rejects run_class mismatch on read, AND acceptance's own guard rejects it too.
+    qual_root = tmp_path / "qual_evidence"
+    ledger_path = qt.make_ledger(tmp_path / "qual_sim", run_id=qt.RUN)
+    qt.start_run(
+        qual_root,
+        run_id=qt.RUN,
+        session_date=qt.SESSION,
+        registration_path=registration,
+        hashes=qt.hashes_for(registration),
+        window_start=date(2026, 4, 1),
+        build_commit="d" * 40,
+        orders_sha256={"intent.py": "e" * 64},
+        build_digest="f" * 64,
+        mint_limits_sha256="1" * 64,
+        ledger_path=ledger_path,
+        **qt.checkers(),
+    )
+    session_store = EvidenceStore.open(qual_root, run_id=qt.RUN, session_id=f"s-{qt.SESSION:%Y%m%d}")
+    session_store.append("non_evaluation_day", {"as_of_date": qt.SESSION.isoformat(), "reason": "cadence"})
+    session_store.append("mutation_check", {"qualifying": True, "as_of_date": qt.SESSION.isoformat()})
+    session_store.append("session_close", {"outcome": "ok"})
+    log_path = qual_root / qt.RUN / "evidence.jsonl"
+    anchor_path = qual_root / qt.RUN / "evidence.anchor"
+    original_log = log_path.read_bytes()
+    original_anchor = anchor_path.read_bytes()
+    orig_witness = session_store.witness_line()
+
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    entries[-1]["run_class"] = "offline_exercise"
+    prev = "0" * 64
+    rebuilt = []
+    for entry in entries:
+        entry["prev_sha256"] = prev
+        body = {k: v for k, v in entry.items() if k != "entry_sha256"}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        entry["entry_sha256"] = digest
+        prev = digest
+        rebuilt.append(json.dumps(entry, sort_keys=True, separators=(",", ":")))
+    log_path.write_text("\n".join(rebuilt) + "\n", encoding="utf-8")
+    anchor_path.write_text(json.dumps({"seq": len(entries), "head_sha256": prev}) + "\n", encoding="utf-8")
+    witness_qual = tmp_path / "witness_qual.md"
+    witness_qual.write_text(f"witness run={qt.RUN} seq={len(entries)} head={prev}\n", encoding="utf-8")
+    with pytest.raises(EvidenceCorrupt) as corrupt:
+        acceptance_module.evaluate_acceptance(
+            root=qual_root,
+            run_id=qt.RUN,
+            registration_path=registration,
+            witness_log_path=witness_qual,
+            ledger_path=ledger_path,
+            cas_root=tmp_path / "cas",
+            **qt.checkers(),
+        )
+    assert corrupt.value.code == "run_mismatch"
+
+    # Restore clean chain and feed the offline_exercise record straight into acceptance's evaluator.
+    log_path.write_bytes(original_log)
+    anchor_path.write_bytes(original_anchor)
+    witness_qual.write_text(orig_witness + "\n", encoding="utf-8")
+    real_read = acceptance_module.read_records
+
+    def mixed_read(root, run_id):
+        rows = real_read(root, run_id)
+        rows[-1] = {**rows[-1], "run_class": "offline_exercise"}
+        return rows
+
+    monkeypatch.setattr(acceptance_module, "read_records", mixed_read)
+    mixed_result = acceptance_module.evaluate_acceptance(
+        root=qual_root,
+        run_id=qt.RUN,
+        registration_path=registration,
+        witness_log_path=witness_qual,
+        ledger_path=ledger_path,
+        cas_root=tmp_path / "cas",
+        **qt.checkers(),
+    )
+    assert mixed_result.verdict == "NOT PASS"
+    assert "offline_exercise_in_counted_run" in mixed_result.defects
+    assert mixed_result.qualifying_sessions == ()
+    assert f"s-{qt.SESSION:%Y%m%d}" in mixed_result.offline_sessions
 
 
 def test_a_restart_between_decide_and_close_pauses_and_recovers_through_sl9(make_exercise):
