@@ -78,6 +78,38 @@ def test_real_ampersand_symbols_still_pass():
     assert validate_ticker_symbol("M&M") == "M&M"
 
 
+def test_stop_words_apply_to_bare_tokens_so_pnl_l_is_kept():
+    # LSE Personal Assets Trust. Stop words must not reject a suffixed listing
+    # just because the bare base is PNL.
+    assert extract_ticker_from_text("how is PNL.L doing") == "PNL.L"
+    assert extract_ticker_from_text("PNL.L") == "PNL.L"
+    assert validate_ticker_symbol("PNL.L") == "PNL.L"
+    assert validate_ticker_symbol("pnl.l") == "PNL.L"
+    assert extract_ticker_from_text("PNL") is None
+    assert validate_ticker_symbol("PNL") is None
+
+
+def test_dollar_prefixed_stop_word_still_extracts_by_design():
+    # `$` skips the stop-word check: `$P&L` is treated as an explicit symbol.
+    assert extract_dollar_ticker("$P&L") == "P&L"
+    assert extract_ticker_from_text("$P&L this week") == "P&L"
+    assert extract_ticker_from_text("P&L this week") is None
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("Should I buy TCS?", "TCS"),
+        ("Buy 1 share of RELIANCE", "RELIANCE"),
+        ("Can you analyze AAPL?", "AAPL"),
+    ],
+)
+def test_sentence_case_verbs_never_become_tickers(message, expected):
+    found = extract_ticker_from_text(message)
+    assert found == expected
+    assert found not in {"SHOULD", "BUY", "BUY.L", "CAN", "ANALYZE"}
+
+
 @pytest.mark.parametrize(
     "word", ["Should", "should", "Buy", "buy", "Reliance", "reliance", "Tomorrow", "Swing", "margin"]
 )
