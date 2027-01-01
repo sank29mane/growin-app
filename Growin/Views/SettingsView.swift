@@ -77,7 +77,7 @@ struct ApprovalSecuritySection: View {
                             ? "checkmark.shield.fill"
                             : "shield.slash"
                     )
-                    .foregroundStyle(isSelectedKeyConfigured ? .pnlUp : .secondary)
+                    .foregroundStyle(isSelectedKeyConfigured ? Color.pnlUp : Color.secondary)
                 } else {
                     Label("Select a workspace to manage its approval key", systemImage: "shield.slash")
                         .foregroundStyle(.secondary)
@@ -96,7 +96,7 @@ struct ApprovalSecuritySection: View {
                 if let statusMessage {
                     Text(statusMessage)
                         .font(.caption)
-                        .foregroundStyle(statusIsError ? .pnlDown : .pnlUp)
+                        .foregroundStyle(statusIsError ? Color.pnlDown : Color.pnlUp)
                 }
 
                 Button { enroll() } label: {

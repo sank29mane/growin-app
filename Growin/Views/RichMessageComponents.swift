@@ -373,8 +373,8 @@ struct WhaleCard: View, Equatable {
                         .font(.system(size: 8, weight: .bold))
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
-                        .background(.pnlDown.opacity(0.2))
-                        .foregroundStyle(.pnlDown)
+                        .background(Color.pnlDown.opacity(0.2))
+                        .foregroundStyle(Color.pnlDown)
                         .cornerRadius(4)
                 }
             }
@@ -623,7 +623,7 @@ struct PortfolioSnapshotCard: View, Equatable {
                         .foregroundStyle(.secondary)
                     Text(String(format: "%+.2f%%", (portfolio.pnlPercent ?? 0.0) * 100))
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle((portfolio.pnlPercent ?? 0.0) >= 0 ? .pnlUp : .pnlDown)
+                        .foregroundStyle((portfolio.pnlPercent ?? 0.0) >= 0 ? Color.pnlUp : Color.pnlDown)
                 }
                 
                 Spacer()
@@ -836,7 +836,7 @@ struct TradeProposalCard: View, Equatable {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .background(Color.pnlUp.opacity(0.15))
-                        .foregroundStyle(.pnlUp)
+                        .foregroundStyle(Color.pnlUp)
                         .border(Color.pnlUp.opacity(0.3), width: 1)
                     }
                     .buttonStyle(.plain)
@@ -853,7 +853,7 @@ struct TradeProposalCard: View, Equatable {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .background(Color.pnlDown.opacity(0.15))
-                        .foregroundStyle(.pnlDown)
+                        .foregroundStyle(Color.pnlDown)
                         .border(Color.pnlDown.opacity(0.3), width: 1)
                     }
                     .buttonStyle(.plain)
@@ -869,7 +869,7 @@ struct TradeProposalCard: View, Equatable {
                         Text("PROPOSAL \(proposal.status ?? "")")
                     }
                     .font(.system(size: 12, weight: .black))
-                    .foregroundStyle(proposal.status == "APPROVED" ? .pnlUp : .pnlDown)
+                    .foregroundStyle(proposal.status == "APPROVED" ? Color.pnlUp : Color.pnlDown)
                     .padding(.vertical, 8)
                     .padding(.horizontal, 16)
                     .background(Color.white.opacity(0.05))

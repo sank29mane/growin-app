@@ -62,7 +62,7 @@ struct InteractiveChartView: View, Equatable {
                         if showTTMIndicator {
                             Image(systemName: "brain")
                                 .font(.caption2)
-                                .foregroundStyle(.pnlUp.opacity(0.8))
+                                .foregroundStyle(Color.pnlUp.opacity(0.8))
                         }
                     }
                 }
@@ -78,15 +78,15 @@ struct InteractiveChartView: View, Equatable {
                     HStack(spacing: 4) {
                         Image(systemName: "brain.fill")
                             .font(.caption)
-                            .foregroundStyle(.pnlUp)
+                            .foregroundStyle(Color.pnlUp)
                         Text("AI")
                             .font(.caption2)
                             .fontWeight(.bold)
-                            .foregroundStyle(.pnlUp)
+                            .foregroundStyle(Color.pnlUp)
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.pnlUp.opacity(0.1))
+                    .background(Color.pnlUp.opacity(0.1))
                     .cornerRadius(8)
                 }
             }
@@ -151,7 +151,7 @@ struct InteractiveChartView: View, Equatable {
                                     .fontWeight(.bold)
                                 Text(isTTMData ? "TTM-R2 Forecast" : "Historical")
                                     .font(.caption2)
-                                    .foregroundStyle(isTTMData ? .pnlUp : .blue)
+                                    .foregroundStyle(isTTMData ? Color.pnlUp : Color.blue)
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)

@@ -134,7 +134,7 @@ struct ConversationListView: View {
                         .frame(maxHeight: .infinity)
                     } else if let error = viewModel.errorMessage {
                         VStack(spacing: 16) {
-                            Image(systemName: "wifi.exclamationmark").font(.largeTitle).foregroundStyle(.pnlDown)
+                            Image(systemName: "wifi.exclamationmark").font(.largeTitle).foregroundStyle(Color.pnlDown)
                             Text(error).font(.system(size: 13, design: .monospaced)).multilineTextAlignment(.center).padding(.horizontal)
                             Button("Retry Connection") { Task { await viewModel.fetchConversations() } }
                                 .buttonStyle(.plain)
@@ -245,7 +245,7 @@ struct ConversationListView: View {
                                 .accessibilityAddTraits(.isButton)
                             if !selectedIds.isEmpty {
                                 Button(role: .destructive) { showDeleteConfirmation = true } label: {
-                                    HStack { Image(systemName: "trash"); Text("Delete All (\(selectedIds.count))") }.foregroundStyle(.pnlDown)
+                                    HStack { Image(systemName: "trash"); Text("Delete All (\(selectedIds.count))") }.foregroundStyle(Color.pnlDown)
                                 }
                                 .accessibilityLabel("Delete \(selectedIds.count) selected conversations")
                                 .accessibilityHint("Permanently deletes the selected conversations")

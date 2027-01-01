@@ -491,7 +491,7 @@ struct ToolExecutionBlock: View {
                     
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.pnlUp)
+                        .foregroundStyle(Color.pnlUp)
                 }
                 .padding(8)
                 .background(Color.white.opacity(0.05))

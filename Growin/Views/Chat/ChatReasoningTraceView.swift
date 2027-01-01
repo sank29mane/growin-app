@@ -22,7 +22,7 @@ struct ChatReasoningTraceView: View {
                     } else {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 12))
-                            .foregroundStyle(.pnlUp)
+                            .foregroundStyle(Color.pnlUp)
                     }
                 }
 

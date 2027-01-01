@@ -79,7 +79,7 @@ struct TradeApprovalSheet: View {
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
-                    .foregroundStyle(.pnlDown)
+                    .foregroundStyle(Color.pnlDown)
             }
 
             HStack {

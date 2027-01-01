@@ -127,7 +127,7 @@ struct IntelligentConsoleView: View {
                 Spacer()
                 
                 HStack(spacing: 4) {
-                    Circle().fill(.pnlUp).frame(width: 6, height: 6)
+                    Circle().fill(Color.pnlUp).frame(width: 6, height: 6)
                     Text("ON").font(.system(size: 10, weight: .bold, design: .monospaced))
                 }
                 .padding(.horizontal, 8)
