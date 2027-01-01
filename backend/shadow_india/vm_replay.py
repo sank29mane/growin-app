@@ -799,7 +799,8 @@ class _Fold:
         intent = self.intents.get(intent_id)
         if intent is None:
             raise ReplayRefused(EVIDENCE_INVALID)
-        isin = self.identity(intent).isin
+        identity = self.identity(intent)
+        isin = identity.isin
         cumulative = _dec(_need(booking, "cumulative_quantity"), code=EVIDENCE_INVALID)
         price = _dec(_need(booking, "price"), code=EVIDENCE_INVALID)
         charges = _dec(_need(booking, "charges"), code=EVIDENCE_INVALID)
@@ -811,15 +812,25 @@ class _Fold:
         held, cost = self.positions.get(isin, [Decimal(0), Decimal(0)])
         side = _need(intent, "side")
         if side == "buy":
+            symbol = str(_need(intent, "symbol"))
+            buy_code = identity.stock_code
+            if held > 0:
+                if self.symbols.get(isin) != symbol:
+                    raise ReplayRefused(INSTRUMENT_UNRESOLVED)
+                if self.stock_codes.get(isin) != buy_code:
+                    raise ReplayRefused(INSTRUMENT_UNRESOLVED)
             held, cost = held + delta, cost + delta * price + charges
-            self.symbols[isin] = str(_need(intent, "symbol"))
-            self.stock_codes[isin] = self.identity(intent).stock_code
+            self.symbols[isin] = symbol
+            self.stock_codes[isin] = buy_code
         elif side == "sell":
             if delta > held:
                 raise ReplayRefused(EVIDENCE_INVALID)
             remaining = held - delta
             cost = Decimal(0) if remaining == 0 else max(Decimal(0), cost - cost * delta / held)
             held = remaining
+            if remaining == 0:
+                self.stock_codes.pop(isin, None)
+                self.symbols.pop(isin, None)
         else:
             raise ReplayRefused(EVIDENCE_INVALID)
         self.positions[isin] = [held, cost]

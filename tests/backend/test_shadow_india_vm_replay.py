@@ -2375,3 +2375,81 @@ def test_fold_sell_identity_preserves_bought_stock_code_and_refuses_mismatch():
     with pytest.raises(ReplayRefused) as empty:
         fold.identity({**base_sell, "stock_code": ""})
     assert empty.value.code == vm_replay.EVIDENCE_INVALID
+
+
+def test_fold_refuses_conflicting_buy_stock_code_or_symbol_and_clears_when_flat():
+    signals = {
+        "sig-1": {"signal_id": "sig-1", "symbol": "CANBK", "isin": ISIN_A, "series": "EQ", "stock_code": "CANBAN"},
+        "sig-2": {"signal_id": "sig-2", "symbol": "CANBK", "isin": ISIN_A, "series": "EQ", "stock_code": "OTHER"},
+        "sig-3": {"signal_id": "sig-3", "symbol": "CANBK2", "isin": ISIN_A, "series": "EQ", "stock_code": "CANBAN"},
+        "sig-4": {"signal_id": "sig-4", "symbol": "CANBK", "isin": ISIN_A, "series": "EQ", "stock_code": "NEWCODE"},
+    }
+    fold = vm_replay._Fold(signals)
+
+    def book(booking_id: str, intent: dict, qty: str) -> None:
+        fold.apply(intent)
+        fold.apply({"kind": "booking_intent", "booking_id": booking_id, "intent_id": intent["intent_id"],
+                    "cumulative_quantity": qty, "price": "100", "charges": "0"})
+        fold.apply({"kind": "booking_done", "booking_id": booking_id})
+
+    book("b-1", {
+        "kind": "intent", "intent_id": "intent-0001", "signal_id": "sig-1",
+        "leg": LEG_ENTRY, "side": "buy", "symbol": "CANBK", "quantity": "2", "stock_code": "CANBAN",
+    }, "2")
+
+    # Conflicting stock_code on a second BUY for the open ISIN must refuse and leave fold state intact.
+    with pytest.raises(ReplayRefused) as bad_code:
+        book("b-bad-code", {
+            "kind": "intent", "intent_id": "intent-bad-code", "signal_id": "sig-2",
+            "leg": LEG_ENTRY, "side": "buy", "symbol": "CANBK", "quantity": "1", "stock_code": "OTHER",
+        }, "1")
+    assert bad_code.value.code == vm_replay.INSTRUMENT_UNRESOLVED
+    assert fold.positions[ISIN_A][0] == Decimal("2")
+    assert fold.stock_codes[ISIN_A] == "CANBAN"
+
+    # Conflicting symbol on a second BUY for the open ISIN must also refuse.
+    with pytest.raises(ReplayRefused) as bad_sym:
+        book("b-bad-sym", {
+            "kind": "intent", "intent_id": "intent-bad-sym", "signal_id": "sig-3",
+            "leg": LEG_ENTRY, "side": "buy", "symbol": "CANBK2", "quantity": "1", "stock_code": "CANBAN",
+        }, "1")
+    assert bad_sym.value.code == vm_replay.INSTRUMENT_UNRESOLVED
+    assert fold.positions[ISIN_A][0] == Decimal("2")
+    assert fold.symbols[ISIN_A] == "CANBK"
+
+    # Matching second BUY succeeds; matching SELL succeeds; mismatched SELL fails.
+    book("b-2", {
+        "kind": "intent", "intent_id": "intent-0002", "signal_id": "sig-1",
+        "leg": LEG_ENTRY, "side": "buy", "symbol": "CANBK", "quantity": "2", "stock_code": "CANBAN",
+    }, "2")
+    assert fold.positions[ISIN_A][0] == Decimal("4")
+
+    sell_id = exit_intent_id(exit_obligation_id("halve", ISIN_A, date(2026, 10, 27)), 1)
+    with pytest.raises(ReplayRefused) as wrong_sell:
+        fold.identity({"leg": LEG_EXIT, "signal_id": sell_id, "side": "sell",
+                       "symbol": "CANBK", "quantity": "1", "stock_code": "OTHER"})
+    assert wrong_sell.value.code == vm_replay.INSTRUMENT_UNRESOLVED
+
+    book("s-1", {
+        "kind": "intent", "intent_id": "intent-0003", "signal_id": sell_id,
+        "leg": LEG_EXIT, "side": "sell", "symbol": "CANBK", "quantity": "1", "stock_code": "CANBAN",
+    }, "1")
+    assert fold.positions[ISIN_A][0] == Decimal("3")
+    assert fold.stock_codes[ISIN_A] == "CANBAN"
+
+    # Selling the rest clears the held code and symbol so a flat -> re-open BUY can bind a fresh code.
+    book("s-2", {
+        "kind": "intent", "intent_id": "intent-0004", "signal_id": sell_id,
+        "leg": LEG_EXIT, "side": "sell", "symbol": "CANBK", "quantity": "3", "stock_code": "CANBAN",
+    }, "3")
+    assert fold.positions[ISIN_A][0] == Decimal("0")
+    assert ISIN_A not in fold.stock_codes
+    assert ISIN_A not in fold.symbols
+
+    book("b-reopen", {
+        "kind": "intent", "intent_id": "intent-0005", "signal_id": "sig-4",
+        "leg": LEG_ENTRY, "side": "buy", "symbol": "CANBK", "quantity": "1", "stock_code": "NEWCODE",
+    }, "1")
+    assert fold.stock_codes[ISIN_A] == "NEWCODE"
+    assert fold.identity({"leg": LEG_EXIT, "signal_id": sell_id, "side": "sell",
+                          "symbol": "CANBK", "quantity": "1", "stock_code": "NEWCODE"}).stock_code == "NEWCODE"

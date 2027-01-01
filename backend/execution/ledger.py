@@ -914,10 +914,11 @@ def _relay_stock_code_matches(embedded_code: Any, intent: Mapping[str, Any], ins
     symbol = ticker.rsplit(":", 1)[-1]
     if instruments is None:
         return embedded_code == symbol
-    resolve = getattr(instruments, "resolve", None)
-    if not callable(resolve):
+    from .india_guard import IndiaInstrumentMap
+
+    if not isinstance(instruments, IndiaInstrumentMap):
         return False
-    binding = resolve(ticker)
+    binding = instruments.resolve(ticker)
     mapped = getattr(binding, "stock_code", None) if binding is not None else None
     return isinstance(mapped, str) and bool(mapped) and embedded_code == mapped
 
@@ -1748,8 +1749,9 @@ class ExecutionLedger:
         # reopened by passing the binding it was created with.
         self.venue_binding: Optional[VenueBinding] = venue
         self.require_approval = require_approval
-        self._india_instruments = None
-        self.bind_india_instruments(india_instruments)
+        self._india_instruments: Any = None
+        if india_instruments is not None:
+            self.bind_india_instruments(india_instruments)
         if path is not None:
             self.path = Path(path)
         elif venue is not None:
@@ -1823,12 +1825,16 @@ class ExecutionLedger:
     def bind_india_instruments(self, instruments: Any) -> None:
         """Pin the Breeze-code map the Touch ID claim checks ``stock_code`` against.
 
-        ``None`` keeps the symbol-equals-code rule of the app-hosted path. A map must expose
-        ``resolve(ticker)``; anything else is refused rather than ignored.
+        Requires a concrete ``IndiaInstrumentMap`` and can only be bound once to a given map;
+        rebinding to ``None``, a duck-typed object, or a different map raises ``ValueError``.
         """
 
-        if instruments is not None and not callable(getattr(instruments, "resolve", None)):
-            raise ValueError("india instruments must resolve a ticker to a Breeze stock code")
+        from .india_guard import IndiaInstrumentMap
+
+        if not isinstance(instruments, IndiaInstrumentMap):
+            raise ValueError("india instruments must be an IndiaInstrumentMap")
+        if self._india_instruments is not None and self._india_instruments is not instruments:
+            raise ValueError("india instruments are already bound to a different map")
         self._india_instruments = instruments
 
     def require_workspace(self, workspace: object) -> Workspace:

@@ -242,9 +242,11 @@ class AppState:
         ``india_instruments`` injects a real NSE-to-Breeze map when the caller has one. The
         app-hosted path has no instrument registry: ``IndiaInstrument`` carries only the NSE
         symbol, and ``OrderRelayMinter`` still sends that symbol as the stock code. Without an
-        injected map this path keeps ``IndiaInstrumentMap.symbol_is_stock_code()``. A CANBK-style
-        name whose Breeze code differs already fails closed at the quote read. Wiring a registry
-        into production start-up is Phase 65 / operator work, not this residual.
+        injected map this path uses ``IndiaInstrumentMap.symbol_is_stock_code()`` as an
+        unverified compatibility default (NOT an authoritative binding: ``isin`` is ``None``,
+        so if a raw NSE symbol resolves at Breeze to a different instrument, quote and VM
+        identity can agree while naming the wrong instrument). Wiring an authoritative registry
+        into production start-up is Phase 65 work.
         """
         self.close_execution()
         ledger = None
@@ -304,11 +306,12 @@ class AppState:
             relay_quotes = None
             if ws is Workspace.INDIA:
                 clock_args = {} if india_clock is None else {"clock": india_clock}
-                # The app-hosted relay path reads the quote by ``symbol`` and ``OrderRelayMinter`` sends the
-                # symbol as the stock code, so for it (and only it) the symbol is the code unless the caller
-                # injected a real map. There is no registry on this path: market-data ``IndiaInstrument``
-                # has no Breeze code or ISIN, so a default real map cannot be built here. The shadow
-                # runtime passes its own instrument list instead. Phase 65 owns production registry wiring.
+                # Unverified compatibility default (NOT an authoritative binding): the app-hosted
+                # relay path reads the quote by ``symbol`` and ``OrderRelayMinter`` sends the
+                # symbol as the stock code. ``isin`` is ``None``, so this cannot rule out raw-symbol
+                # collisions where a symbol resolves at Breeze to a different instrument. There is no
+                # registry on this path yet (market-data ``IndiaInstrument`` has no Breeze code or
+                # ISIN); Phase 65 owns wiring an authoritative instrument registry into start_execution.
                 instruments = (
                     india_instruments
                     if india_instruments is not None
