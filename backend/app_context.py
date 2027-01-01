@@ -5,6 +5,7 @@ Shared application state and models to avoid circular imports.
 import hashlib
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional
 import sqlite3
 import uuid
@@ -43,7 +44,13 @@ from execution.venue import (
     spec_for,
 )
 from execution.approval import ApprovalService
-from execution.india_guard import IndiaAdmissionGuard, IndiaInstrumentMap, IndiaQuoteEvidence
+from execution.india_guard import (
+    IndiaAdmissionGuard,
+    IndiaInstrumentBinding,
+    IndiaInstrumentMap,
+    IndiaQuoteEvidence,
+)
+from execution.ledger import _snapshot_india_instruments
 from private_config import PrivateConfigError, load_workspace_config
 from risk_india.drawdown import MarkMissing, SessionResult, pending_batches
 from risk_india.rules import IST, RiskConfigError
@@ -317,11 +324,18 @@ class AppState:
                     if india_instruments is not None
                     else IndiaInstrumentMap.symbol_is_stock_code()
                 )
-                if india_instruments is not None and not isinstance(india_instruments, IndiaInstrumentMap):
-                    raise VenueError("VENUE_UNAVAILABLE", venue or "india")
-                ledger.bind_india_instruments(instruments)
+                snapshot = _snapshot_india_instruments(instruments)
+                pinned = IndiaInstrumentMap(
+                    {
+                        ticker: IndiaInstrumentBinding(stock_code, isin)
+                        for ticker, (stock_code, isin) in snapshot.bindings.items()
+                    },
+                    symbol_is_code=snapshot.symbol_is_code,
+                )
+                pinned._bindings = MappingProxyType(pinned._bindings)
+                ledger.bind_india_instruments(pinned)
                 india_guard = IndiaAdmissionGuard.from_config(
-                    config, ledger, instruments=instruments, **clock_args
+                    config, ledger, instruments=pinned, **clock_args
                 )
                 if is_shadow_binding(binding):
                     # The relay ledger holds the same two caps the India limits file names, in
