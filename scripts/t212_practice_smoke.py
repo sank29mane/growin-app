@@ -52,6 +52,12 @@ HEALTHY_RECONCILE_CODES = frozenset(
     {"ADOPTED", "APPLIED", "UNCHANGED", "NOT_VISIBLE", "FILL_EVIDENCE_PENDING", "NO_MATCH", "NOT_RECONCILABLE"}
 )
 HEALTHY_POSITION_CHECKS = frozenset({"OK", "SKIPPED"})
+# Only genuinely non-terminal, still-open waiting outcomes (and fresh adoption of an
+# UNKNOWN order into a non-terminal, unfilled state such as ACKNOWLEDGED) may carry
+# position_check == "SKIPPED". Every terminal state (FILLED, CANCELLED, REJECTED,
+# FAILED, UNKNOWN), PARTIALLY_FILLED, NOT_RECONCILABLE, APPLIED, and UNCHANGED must
+# carry position_check == "OK".
+SKIP_ALLOWED_CODES = frozenset({"NOT_VISIBLE", "FILL_EVIDENCE_PENDING", "NO_MATCH", "ADOPTED"})
 STEP_ORDER = ("buy-1", "buy-2", "buy-3", "cancel", "buy-q1", "sell")
 
 PREPARE = "/api/t212-practice/preparations"
@@ -345,11 +351,15 @@ class Smoke:
         problems = []
         if code not in HEALTHY_RECONCILE_CODES:
             problems.append(f"{body.get('state')}/{code}")
-        check_required = code in {"APPLIED", "UNCHANGED"} or state in {"FILLED", "PARTIALLY_FILLED"}
-        if check_required:
-            if position_check != "OK":
+        skip_allowed = (
+            state not in TERMINAL_STATES
+            and state != "PARTIALLY_FILLED"
+            and code in SKIP_ALLOWED_CODES
+        )
+        if skip_allowed:
+            if position_check not in HEALTHY_POSITION_CHECKS:
                 problems.append(f"position check {position_check}")
-        elif position_check not in HEALTHY_POSITION_CHECKS:
+        elif position_check != "OK":
             problems.append(f"position check {position_check}")
         if not problems:
             return

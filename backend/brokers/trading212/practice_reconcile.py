@@ -56,6 +56,7 @@ MAX_HISTORY_PAGES = 30
 FILL_VALUE_TOLERANCE = Decimal("0.10")
 
 _OPEN_STATUSES = frozenset({"LOCAL", "UNCONFIRMED", "CONFIRMED", "NEW", "CANCELLING"})
+_TERMINAL_STATUSES = frozenset({"FILLED", "CANCELLED", "REJECTED"})
 _RECONCILABLE = frozenset({"ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"})
 
 
@@ -397,6 +398,8 @@ class PracticeReconciler:
             cumulative_notional += value
         raw_filled = order_obj.get("filledQuantity")
         if raw_filled is None:
+            if status in _TERMINAL_STATUSES or status == "PARTIALLY_FILLED":
+                return self._anomaly(order, before, broker_id, "FILLED_QUANTITY_INVALID")
             reported_filled = Decimal("0")
         else:
             reported_filled = _broker_decimal(raw_filled)
@@ -405,14 +408,28 @@ class PracticeReconciler:
         if status == "FILLED":
             if ordered is None or ordered == 0:
                 return self._anomaly(order, before, broker_id, "ORDER_QUANTITY_INVALID")
-            if cumulative_qty > abs(ordered):
+            if cumulative_qty > abs(ordered) or reported_filled > abs(ordered):
                 return self._anomaly(order, before, broker_id, "FILL_EXCEEDS_ORDER")
-            if cumulative_qty < abs(ordered):
+            if cumulative_qty < abs(ordered) or reported_filled > cumulative_qty:
                 # Filled, but its fills are not in history yet (A7): wait, never guess.
                 return ReconcileResult(
                     proposal_id, before, before, "FILL_EVIDENCE_PENDING", broker_id
                 )
-        elif status == "PARTIALLY_FILLED" and reported_filled > cumulative_qty:
+            if cumulative_qty != reported_filled:
+                return self._anomaly(order, before, broker_id, "FILL_EVIDENCE_MISMATCH")
+        elif status in _TERMINAL_STATUSES:
+            if ordered is not None and ordered != 0 and (
+                cumulative_qty > abs(ordered) or reported_filled > abs(ordered)
+            ):
+                return self._anomaly(order, before, broker_id, "FILL_EXCEEDS_ORDER")
+            if reported_filled > cumulative_qty:
+                # Terminal with reported fills not yet in history: wait, keep reservation intact.
+                return ReconcileResult(
+                    proposal_id, before, before, "FILL_EVIDENCE_PENDING", broker_id
+                )
+            if cumulative_qty != reported_filled:
+                return self._anomaly(order, before, broker_id, "FILL_EVIDENCE_MISMATCH")
+        elif reported_filled > cumulative_qty:
             return ReconcileResult(proposal_id, before, before, "FILL_EVIDENCE_PENDING", broker_id)
 
         target = self._map_status(status, cumulative_qty, ordered)
@@ -625,33 +642,59 @@ class PracticeReconciler:
         if account_error is not None:
             self._record_anomaly(order.proposal_id, account_error)
             return self._with(result, account_error)
-        ticker = str(order.intent["ticker"])
         try:
-            body = await self._get_json("/equity/positions", params={"ticker": ticker})
+            body = await self._get_json("/equity/positions")
         except ReconcileRefused:
+            self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
             return self._with(result, "POSITION_CHECK_FAILED")
         if not isinstance(body, list):
+            self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
             return self._with(result, "POSITION_CHECK_FAILED")
-        broker_quantity = Decimal("0")
-        seen_ticker = False
+        seen_tickers: set[str] = set()
+        broker_map: dict[str, Decimal] = {}
         for item in body:
-            instrument = item.get("instrument") if isinstance(item, Mapping) else None
-            if isinstance(instrument, Mapping) and instrument.get("ticker") == ticker:
-                if seen_ticker:
-                    return self._with(result, "POSITION_CHECK_FAILED")
-                seen_ticker = True
-                parsed_qty = _broker_decimal(item.get("quantity"))
-                if parsed_qty is None or parsed_qty < 0:
-                    return self._with(result, "POSITION_CHECK_FAILED")
-                broker_quantity = parsed_qty
-        held = self._ledger.get_paper_position(
-            self._binding.account_id,
-            self._binding.currency,
-            ticker,
-            workspace=self._ledger.workspace,
-        )
-        ledger_quantity = Decimal(held["quantity"]) if held else Decimal("0")
-        if broker_quantity != ledger_quantity:
+            if not isinstance(item, Mapping):
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            instrument = item.get("instrument")
+            if not isinstance(instrument, Mapping):
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            item_ticker = instrument.get("ticker")
+            if (
+                not isinstance(item_ticker, str)
+                or not item_ticker
+                or item_ticker != item_ticker.strip()
+            ):
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            if item_ticker in seen_tickers:
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            seen_tickers.add(item_ticker)
+            parsed_qty = _broker_decimal(item.get("quantity"))
+            if parsed_qty is None or parsed_qty < 0:
+                self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+                return self._with(result, "POSITION_CHECK_FAILED")
+            if parsed_qty > 0:
+                broker_map[item_ticker] = parsed_qty
+        try:
+            ledger_rows = self._ledger.list_paper_positions(
+                self._binding.account_id,
+                self._binding.currency,
+                workspace=self._ledger.workspace,
+            )
+            ledger_map: dict[str, Decimal] = {}
+            for held_ticker, row in ledger_rows.items():
+                held_qty = _decimal(row["quantity"])
+                if held_qty is None or held_qty < 0:
+                    raise InvalidOperation("invalid ledger quantity")
+                if held_qty > 0:
+                    ledger_map[held_ticker] = held_qty
+        except (LedgerError, InvalidOperation, KeyError, TypeError):
+            self._record_anomaly(order.proposal_id, "POSITION_CHECK_FAILED")
+            return self._with(result, "POSITION_CHECK_FAILED")
+        if broker_map != ledger_map:
             self._record_anomaly(order.proposal_id, "POSITION_MISMATCH")
             return self._with(result, "POSITION_MISMATCH")
         return self._with(result, "OK")

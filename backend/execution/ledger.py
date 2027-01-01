@@ -4824,6 +4824,21 @@ class ExecutionLedger:
             return None
         return {"quantity": str(row["quantity"]), "notional": str(row["notional"])}
 
+    def list_paper_positions(
+        self, account: str, currency: str, *, workspace: Workspace | str
+    ) -> dict[str, Mapping[str, str]]:
+        self.require_workspace(workspace)
+        with self._mutex:
+            rows = self._require_connection().execute(
+                "SELECT ticker, quantity, notional FROM paper_positions "
+                "WHERE workspace = ? AND account = ? AND currency = ? ORDER BY ticker",
+                (self.workspace, account, currency),
+            ).fetchall()
+        return {
+            str(row["ticker"]): {"quantity": str(row["quantity"]), "notional": str(row["notional"])}
+            for row in rows
+        }
+
     def reject(self, proposal_id: str, notes: Optional[str] = None) -> LedgerOrder:
         if self._simulation_active and self.get_reservation(proposal_id) is not None:
             # A reserved simulated order is closed by ``expire_simulated_order``, which also

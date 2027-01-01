@@ -658,3 +658,54 @@ def test_an_anomaly_while_reconciling_the_far_buys_next_day_stops_and_is_persist
         again.reconcile_all()
     assert len(backend.posts_to(smoke.RECONCILE)) == 1, "stopped at the first anomaly"
     assert evidence.steps[-1]["step"] == "anomaly"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"state": "CANCELLED", "code": "NOT_RECONCILABLE", "position_check": "SKIPPED"},
+        {"state": "ACKNOWLEDGED", "code": "NOT_RECONCILABLE", "position_check": "SKIPPED"},
+        {"state": "FILLED", "code": "NOT_RECONCILABLE", "position_check": "SKIPPED"},
+        {"state": "CANCELLED", "code": "ADOPTED", "position_check": "SKIPPED"},
+        {"state": "REJECTED", "code": "ADOPTED", "position_check": "SKIPPED"},
+        {"state": "FILLED", "code": "ADOPTED", "position_check": "SKIPPED"},
+        {"state": "PARTIALLY_FILLED", "code": "ADOPTED", "position_check": "SKIPPED"},
+        {"state": "UNKNOWN", "code": "NO_MATCH", "position_check": "SKIPPED"},
+        {"state": "ACKNOWLEDGED", "code": "UNCHANGED", "position_check": "SKIPPED"},
+    ],
+    ids=[
+        "not-reconcilable-cancelled-skipped",
+        "not-reconcilable-ack-skipped",
+        "not-reconcilable-filled-skipped",
+        "adopted-cancelled-skipped",
+        "adopted-rejected-skipped",
+        "adopted-filled-skipped",
+        "adopted-partial-skipped",
+        "unknown-no-match-skipped",
+        "unchanged-ack-skipped",
+    ],
+)
+def test_check_reconcile_rejects_skipped_on_not_reconcilable_and_terminal_states(tmp_path, extra):
+    backend = StubBackend()
+    backend.reconcile_extra["prop-1"] = extra
+    run, backend, ask, said, evidence = build(tmp_path, far("VODl_EQ"), backend)
+    run.preflight()
+    with pytest.raises(smoke.SmokeError, match="position check SKIPPED"):
+        run.buy_far(1)
+    assert evidence.steps[-1]["step"] == "anomaly"
+    assert evidence.steps[0]["anomaly"]["position_check"] == "SKIPPED"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"state": "ACKNOWLEDGED", "code": "NOT_VISIBLE", "position_check": "SKIPPED"},
+        {"state": "ACKNOWLEDGED", "code": "FILL_EVIDENCE_PENDING", "position_check": "SKIPPED"},
+        {"state": "ACKNOWLEDGED", "code": "ADOPTED", "position_check": "SKIPPED"},
+        {"state": "CANCELLED", "code": "NOT_RECONCILABLE", "position_check": "OK"},
+    ],
+)
+def test_check_reconcile_allows_skipped_only_for_non_terminal_pending_outcomes(tmp_path, payload):
+    run, backend, ask, said, evidence = build(tmp_path, [])
+    run._check_reconcile("prop-1", payload)
+    assert evidence.steps == []
