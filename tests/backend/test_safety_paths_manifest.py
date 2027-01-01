@@ -19,6 +19,7 @@ SAFETY_GUARD = REPO_ROOT / ".github" / "scripts" / "safety-guard.sh"
 EXISTING_ENTRIES = (
     "backend/execution/*",
     "backend/brokers/*",
+    "gateway/*",
     "backend/market_data/*",
     "backend/simulation/*",
     "backend/costs/*",
@@ -78,7 +79,7 @@ def bash_matches(path: str, pattern: str) -> bool:
 
 def test_existing_entries_are_still_present():
     present = entries()
-    assert len(EXISTING_ENTRIES) == 21
+    assert len(EXISTING_ENTRIES) == 22
     for entry in EXISTING_ENTRIES:
         assert entry in present, f"{entry} was removed from .github/safety-paths.txt"
 

@@ -3,6 +3,7 @@
 # One glob per line (bash extglob, matched against repo-relative paths).
 backend/execution/*
 backend/brokers/*
+gateway/*
 backend/market_data/*
 backend/simulation/*
 backend/costs/*
