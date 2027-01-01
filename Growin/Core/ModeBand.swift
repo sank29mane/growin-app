@@ -53,6 +53,7 @@ final class FrontWindowChrome {
     /// Nil until a real backend or latch source populates it. Never invent 8.0%.
     var haltHeadroomPercent: Double? = nil
     var isTier3Halt = false
+    @ObservationIgnored private(set) var ownerWindowID: ObjectIdentifier?
 
     var isBound: Bool { workspace != nil }
 
@@ -70,19 +71,28 @@ final class FrontWindowChrome {
     }
 
     func publish(
+        owner: ObjectIdentifier,
         workspace: WindowWorkspace?,
         mode: ModeBand.Kind,
         publishesIndiaHaltHeadroom: Bool
     ) {
+        self.ownerWindowID = owner
         self.workspace = workspace
         self.mode = workspace == nil ? .unknown : mode
         self.publishesIndiaHaltHeadroom = publishesIndiaHaltHeadroom && workspace == .india
     }
 
+    func clearIfOwner(owner: ObjectIdentifier) {
+        guard ownerWindowID == owner else { return }
+        publishUnbound()
+    }
+
     func publishUnbound() {
+        ownerWindowID = nil
         workspace = nil
         mode = .unknown
         publishesIndiaHaltHeadroom = false
+        haltHeadroomPercent = nil
     }
 }
 
@@ -296,10 +306,13 @@ struct WorkspaceWindowChrome<Content: View>: View {
                 let previous = windowBox.window
                 windowBox.window = window
                 if window == nil {
-                    if NSApp?.keyWindow == nil || NSApp?.keyWindow === previous {
-                        chrome.publishUnbound()
+                    if let previous {
+                        chrome.clearIfOwner(owner: ObjectIdentifier(previous))
                     }
                 } else {
+                    if let previous, previous !== window {
+                        chrome.clearIfOwner(owner: ObjectIdentifier(previous))
+                    }
                     publishIfKey()
                 }
             }
@@ -334,17 +347,13 @@ struct WorkspaceWindowChrome<Content: View>: View {
                   window === boundWindow else {
                 return
             }
-            Task { @MainActor in
-                if NSApp?.keyWindow == nil {
-                    chrome.publishUnbound()
-                }
-            }
+            chrome.clearIfOwner(owner: ObjectIdentifier(boundWindow))
         }
         .onDisappear {
             let departing = windowBox.window
             windowBox.window = nil
-            if NSApp?.keyWindow == nil || NSApp?.keyWindow === departing {
-                chrome.publishUnbound()
+            if let departing {
+                chrome.clearIfOwner(owner: ObjectIdentifier(departing))
             }
         }
     }
@@ -352,6 +361,7 @@ struct WorkspaceWindowChrome<Content: View>: View {
     private func publishIfKey() {
         guard let boundWindow = windowBox.window, boundWindow.isKeyWindow else { return }
         chrome.publish(
+            owner: ObjectIdentifier(boundWindow),
             workspace: workspace,
             mode: mode,
             publishesIndiaHaltHeadroom: publishesIndiaHaltHeadroom
