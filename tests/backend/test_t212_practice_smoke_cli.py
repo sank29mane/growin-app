@@ -672,6 +672,7 @@ def test_an_anomaly_while_reconciling_the_far_buys_next_day_stops_and_is_persist
         {"state": "PARTIALLY_FILLED", "code": "ADOPTED", "position_check": "SKIPPED"},
         {"state": "UNKNOWN", "code": "NO_MATCH", "position_check": "SKIPPED"},
         {"state": "ACKNOWLEDGED", "code": "UNCHANGED", "position_check": "SKIPPED"},
+        {"state": "ACKNOWLEDGED", "code": "FILL_EVIDENCE_PENDING", "position_check": "SKIPPED"},
     ],
     ids=[
         "not-reconcilable-cancelled-skipped",
@@ -683,6 +684,7 @@ def test_an_anomaly_while_reconciling_the_far_buys_next_day_stops_and_is_persist
         "adopted-partial-skipped",
         "unknown-no-match-skipped",
         "unchanged-ack-skipped",
+        "fill-evidence-pending-ack-skipped",
     ],
 )
 def test_check_reconcile_rejects_skipped_on_not_reconcilable_and_terminal_states(tmp_path, extra):
@@ -700,7 +702,7 @@ def test_check_reconcile_rejects_skipped_on_not_reconcilable_and_terminal_states
     "payload",
     [
         {"state": "ACKNOWLEDGED", "code": "NOT_VISIBLE", "position_check": "SKIPPED"},
-        {"state": "ACKNOWLEDGED", "code": "FILL_EVIDENCE_PENDING", "position_check": "SKIPPED"},
+        {"state": "ACKNOWLEDGED", "code": "NO_MATCH", "position_check": "SKIPPED"},
         {"state": "ACKNOWLEDGED", "code": "ADOPTED", "position_check": "SKIPPED"},
         {"state": "CANCELLED", "code": "NOT_RECONCILABLE", "position_check": "OK"},
     ],
@@ -709,3 +711,62 @@ def test_check_reconcile_allows_skipped_only_for_non_terminal_pending_outcomes(t
     run, backend, ask, said, evidence = build(tmp_path, [])
     run._check_reconcile("prop-1", payload)
     assert evidence.steps == []
+
+
+def test_far_buy_rejects_fill_evidence_pending_even_when_position_check_ok(tmp_path):
+    backend = StubBackend()
+    backend.reconcile_extra["prop-1"] = {
+        "state": "ACKNOWLEDGED",
+        "code": "FILL_EVIDENCE_PENDING",
+        "position_check": "OK",
+    }
+    run, backend, ask, said, evidence = build(tmp_path, far("VODl_EQ"), backend)
+    run.preflight()
+    with pytest.raises(smoke.SmokeError, match="FILL_EVIDENCE_PENDING"):
+        run.buy_far(1)
+    assert run.far_tickers == []
+    assert evidence.steps[0]["reconciles"] == ["ACKNOWLEDGED/FILL_EVIDENCE_PENDING"]
+
+
+@pytest.mark.parametrize(
+    "extra,should_proceed,match",
+    [
+        ({"state": "FILLED", "code": "NOT_RECONCILABLE", "position_check": "OK"}, True, None),
+        (
+            {"state": "FILLED", "code": "NOT_RECONCILABLE", "position_check": "POSITION_MISMATCH"},
+            False,
+            "POSITION_MISMATCH",
+        ),
+        (
+            {"state": "FILLED", "code": "NOT_RECONCILABLE", "position_check": "SKIPPED"},
+            False,
+            "position check SKIPPED",
+        ),
+    ],
+    ids=["ok", "position-mismatch", "skipped"],
+)
+def test_sell_q1_requests_terminal_position_check_and_stops_on_drift_or_skipped(
+    tmp_path, extra, should_proceed, match
+):
+    backend = StubBackend()
+    run, backend, ask, said, evidence = build(
+        tmp_path, q1("MARKETABLEl_EQ") + sell("MARKETABLEl_EQ"), backend
+    )
+    run.preflight()
+    run.buy_q1()
+    prepares_before = len(backend.posts_to(smoke.PREPARE))
+    reconciles_before = len(backend.posts_to(smoke.RECONCILE))
+    backend.reconcile_extra["prop-1"] = extra
+    if should_proceed:
+        run.sell_q1()
+        assert len(backend.posts_to(smoke.PREPARE)) == prepares_before + 1
+    else:
+        with pytest.raises(smoke.SmokeError, match=match):
+            run.sell_q1()
+        assert len(backend.posts_to(smoke.PREPARE)) == prepares_before
+    sell_check_req = backend.posts_to(smoke.RECONCILE)[reconciles_before]
+    assert sell_check_req[2] == {
+        "confirmation": "RECONCILE_T212_PRACTICE",
+        "proposal_id": "prop-1",
+        "check_terminal_positions": True,
+    }

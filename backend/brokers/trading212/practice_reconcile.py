@@ -253,13 +253,20 @@ class PracticeReconciler:
 
     # --- entry point -----------------------------------------------------------
 
-    async def reconcile(self, proposal_id: str) -> ReconcileResult:
+    async def reconcile(
+        self, proposal_id: str, *, check_terminal_positions: bool = False
+    ) -> ReconcileResult:
         order = self._ledger.get_order(proposal_id)
         if order is None:
             raise ReconcileRefused("ORDER_NOT_FOUND")
         before = order.state
         if before not in _RECONCILABLE:
-            return ReconcileResult(proposal_id, before, before, "NOT_RECONCILABLE")
+            result = ReconcileResult(proposal_id, before, before, "NOT_RECONCILABLE")
+            if check_terminal_positions and before in _TERMINAL_STATUSES:
+                if str(order.intent.get("account")) != self._binding.account_id:
+                    raise ReconcileRefused("ACCOUNT_BINDING_MISMATCH")
+                return await self._with_position_check(result, order)
+            return result
         if str(order.intent.get("account")) != self._binding.account_id:
             raise ReconcileRefused("ACCOUNT_BINDING_MISMATCH")
         admission = self._ledger.get_admission(proposal_id)

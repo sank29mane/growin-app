@@ -1077,3 +1077,67 @@ async def test_cancel_releases_only_through_a_reconcile_never_by_the_delete_itse
         assert LIVE_KEY_CANARY not in json.dumps([str(r.url) for r in stack.broker.requests])
     finally:
         stack.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_reconcile_with_check_terminal_positions_runs_full_cross_check(
+    tmp_path, private_config_dir, monkeypatch
+):
+    stack = await start_practice_stack(tmp_path, private_config_dir, monkeypatch)
+    try:
+        await place(stack, "q1-term-1", quantity="1")
+        stack.broker.fill(7000001, price=49.0)
+        first = await stack.adapter.reconciler.reconcile("q1-term-1")
+        assert first.state == "FILLED"
+        assert first.position_check == "OK"
+
+        # Default repeat reconcile remains a zero-read no-op.
+        reads_before_noop = len(stack.broker.requests)
+        noop = await stack.adapter.reconciler.reconcile("q1-term-1")
+        assert noop.code == "NOT_RECONCILABLE"
+        assert noop.position_check == "SKIPPED"
+        assert len(stack.broker.requests) == reads_before_noop
+
+        # Opt-in terminal check verifies account summary and full unfiltered positions.
+        body = {
+            "confirmation": "RECONCILE_T212_PRACTICE",
+            "proposal_id": "q1-term-1",
+            "check_terminal_positions": True,
+        }
+        reads_before_ok = len(stack.broker.requests)
+        async with route_client(stack, monkeypatch) as client:
+            bad = await client.post(
+                "/api/t212-practice/reconciliations",
+                json={**body, "check_terminal_positions": "yes"},
+            )
+            assert bad.status_code == 422
+            ok_resp = await client.post("/api/t212-practice/reconciliations", json=body)
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["code"] == "NOT_RECONCILABLE"
+            assert ok_resp.json()["state"] == "FILLED"
+            assert ok_resp.json()["position_check"] == "OK"
+            checked_paths = [
+                (r.method, r.url.path.removeprefix("/api/v0"))
+                for r in stack.broker.requests[reads_before_ok:]
+            ]
+            assert checked_paths == [
+                ("GET", "/equity/account/summary"),
+                ("GET", "/equity/positions"),
+            ]
+            assert "ticker" not in stack.broker.requests[-1].url.params
+
+            # Drift in an unrelated holding fails closed with POSITION_MISMATCH.
+            stack.broker.positions["LLOYl_EQ"] = Decimal("3")
+            drift_resp = await client.post("/api/t212-practice/reconciliations", json=body)
+            assert drift_resp.status_code == 200
+            assert drift_resp.json()["code"] == "NOT_RECONCILABLE"
+            assert drift_resp.json()["state"] == "FILLED"
+            assert drift_resp.json()["position_check"] == "POSITION_MISMATCH"
+
+        assert any(
+            e.event_type == "RECONCILIATION_ANOMALY" and e.payload == {"code": "POSITION_MISMATCH"}
+            for e in stack.ledger.list_events("q1-term-1")
+        )
+        assert len(stack.broker.posts) == 1
+    finally:
+        stack.close()
