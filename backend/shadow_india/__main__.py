@@ -33,6 +33,7 @@ import contextlib
 import io
 import json
 import re
+import subprocess
 import sys
 from dataclasses import asdict
 from datetime import date, datetime
@@ -50,13 +51,15 @@ from private_config.loader import load_shadow_runtime_config, load_workspace_con
 from risk_india.rules import RiskConfigError
 from risk_india.state import StateUnreadable, limit_fields_from_config, read_state
 
-from . import policy, reconcile, report, vm_codes, vm_replay
+from . import acceptance, policy, qualify, reconcile, report, vm_codes, vm_replay
 from . import runtime as runtime_module
 from .evidence import (
+    GENESIS,
     EvidenceCorrupt,
     EvidenceError,
     EvidenceRefused,
     EvidenceStore,
+    WitnessMismatch,
     read_records,
     validate_payload,
     verify_witness,
@@ -124,6 +127,37 @@ def _day(text: str) -> date:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="shadow_india", description="Shadow runner operator commands.")
     sub = parser.add_subparsers(dest="command", required=True)
+    start = sub.add_parser("start-run", help="open a qualifying run after every QP hash and predicate verifies")
+    start.add_argument("--class", dest="run_class", required=True, choices=("qualifying",))
+    start.add_argument("--registration", required=True, help="signed 64-COVERAGE-REGISTRATION.md")
+    start.add_argument("--root", required=True, help="evidence root (outside the repository)")
+    start.add_argument("--run-id", required=True)
+    start.add_argument("--session", required=True, type=_day, help="session date, YYYY-MM-DD")
+    start.add_argument(
+        "--private-dir", default=None,
+        help="private/ directory holding the india/ config files. Every command refuses without it "
+             "(forbidden_literals_not_registered)",
+    )
+    start.add_argument(
+        "--cas-procedure-version", required=True, type=int,
+        help="must equal the procedure version named in the registration",
+    )
+    start.add_argument("--repo-root", default=None, help="repository root used for commit-pinned QP checks")
+    check_reg = sub.add_parser("qualify-check", help="read-only QP hash and predicate check of a registration")
+    check_reg.add_argument("--registration", required=True, help="signed 64-COVERAGE-REGISTRATION.md")
+    check_reg.add_argument("--repo-root", default=None, help="repository root used for commit-pinned QP checks")
+    accept = sub.add_parser("acceptance", help="evaluate a qualifying run and optionally write the two reports")
+    accept.add_argument("--run", dest="run_id", required=True)
+    accept.add_argument("--root", required=True, help="evidence root (outside the repository)")
+    accept.add_argument("--registration", required=True)
+    accept.add_argument("--log", required=True, help="witness log the operator pasted heads into")
+    accept.add_argument("--ledger", required=True, help="read-only simulation ledger path")
+    accept.add_argument("--cas-root", default=None, help="CAS snapshot store root")
+    accept.add_argument("--repo-root", default=None)
+    accept.add_argument(
+        "--out-dir", default=None,
+        help="write 64-SHADOW-REPORT.md and 64-ENTRY-GATE-65.md here; without it the command prints only",
+    )
     for name in ("open-run", "decide", "close", "resume", "hand-flatten", "status", *RELEASE_COMMANDS):
         command = sub.add_parser(name)
         command.add_argument("--root", required=True, help="evidence root (outside the repository)")
@@ -166,6 +200,11 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--pause-seq", type=int, action="append", dest="pause_seq", metavar="N",
                 help="clear only this open pause (repeatable); without it every pause `resume` may clear is cleared",
+            )
+        if name == "decide":
+            command.add_argument(
+                "--log", default=None,
+                help="witness log; a registered qualifying run refuses decide without a verified earlier row",
             )
     replay = sub.add_parser(REPLAY_COMMAND, help="D-23: replay the recorded sessions through the recorded VM build")
     replay.add_argument("--root", required=True, help="evidence root (outside the repository)")
@@ -694,6 +733,158 @@ def _verify_witness_command(
     return {"verified": len(heads), "heads": [[seq, head] for seq, head in heads]}
 
 
+def _repo_root(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "repo_root", None)
+    return Path(raw).resolve() if raw else Path.cwd().resolve()
+
+
+def _git_checkers(repo_root: Path) -> dict[str, Any]:
+    """Commit-pinned QP checks. ``qualify.py`` stays pure; this edge may call git."""
+
+    def ancestor(ancestor_sha: str, descendant_sha: str) -> bool:
+        completed = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+            check=False, capture_output=True,
+        )
+        return completed.returncode == 0
+
+    def commit_file(commit: str, rel_path: str) -> bytes | None:
+        completed = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{commit}:{rel_path}"],
+            check=False, capture_output=True,
+        )
+        return completed.stdout if completed.returncode == 0 else None
+
+    def route_present(commit: str) -> bool:
+        blob = commit_file(commit, "gateway/vm/gateway_vm/app.py")
+        return blob is not None and b"/v1/bars/intraday" in blob
+
+    return {"repo_root": repo_root, "ancestor_checker": ancestor, "commit_file_fn": commit_file, "route_checker": route_present}
+
+
+def _qualify_check_command(args: argparse.Namespace) -> dict[str, Any]:
+    verified = qualify.verify_registration(Path(args.registration), **_git_checkers(_repo_root(args)))
+    return {
+        "status": "PASS",
+        "registration_sha256": verified.registration_sha256,
+        "cas_procedure_version": verified.cas_procedure_version,
+        "schedule_version": verified.schedule_version,
+        "u24_status": verified.u24_status,
+    }
+
+
+def _acceptance_command(args: argparse.Namespace, out: TextIO) -> int:
+    result = acceptance.evaluate_acceptance(
+        root=Path(args.root),
+        run_id=args.run_id,
+        registration_path=Path(args.registration),
+        witness_log_path=Path(args.log),
+        cas_root=Path(args.cas_root) if args.cas_root else None,
+        ledger_path=Path(args.ledger),
+        **_git_checkers(_repo_root(args)),
+    )
+    shadow = acceptance.render_shadow_report(result)
+    gate = acceptance.render_entry_gate_report(result)
+    if args.out_dir is not None:
+        target = Path(args.out_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "64-SHADOW-REPORT.md").write_text(shadow, encoding="utf-8")
+        (target / "64-ENTRY-GATE-65.md").write_text(gate, encoding="utf-8")
+    _print(out, {
+        "run": result.run_id, "verdict": result.verdict, "label": result.label,
+        "d06_label": result.d06_label, "qualifying_sessions": list(result.qualifying_sessions),
+        "defects": list(result.defects), "replay": result.replay.verdict,
+    })
+    return EXIT_OK if result.verdict == acceptance.PASS else EXIT_REFUSED
+
+
+def _start_run_command(
+    args: argparse.Namespace,
+    runtime_factory: Optional[Callable[[argparse.Namespace], Any]],
+    forbidden_source: Optional[Callable[[argparse.Namespace], Sequence[str]]],
+) -> dict[str, Any]:
+    if args.run_class != "qualifying":
+        raise qualify.QualifyRefused("bad_run_class", field="run_class")
+    verified = qualify.verify_registration(Path(args.registration), **_git_checkers(_repo_root(args)))
+    if args.cas_procedure_version != verified.cas_procedure_version:
+        raise qualify.QualifyRefused("cas_procedure_version_mismatch", field="cas_procedure_version")
+    literals = _forbidden_literals(args, forbidden_source)
+    if runtime_factory is not None:
+        runtime = runtime_factory(args)
+        try:
+            starter = getattr(runtime, "start_run", None)
+            if callable(starter):
+                return dict(starter())
+            raise qualify.QualifyRefused("start_run_runtime_missing", field="runtime")
+        finally:
+            _shutdown(runtime)
+    open_args = argparse.Namespace(
+        command="open-run",
+        root=args.root,
+        run_id=args.run_id,
+        session=args.session,
+        private_dir=args.private_dir,
+        cas_procedure_version=args.cas_procedure_version,
+        forbidden_source=forbidden_source,
+    )
+    runtime = runtime_module.production_runtime(open_args)
+    try:
+        pre = runtime._pre
+        if runtime._build is None:
+            raise RuntimeRefused("vm_build_unavailable")
+        from risk_india.state import limits_from_config
+        mint_limits_sha256 = limits_from_config(pre.exec_config).sha256
+        store = runtime_module.PilotDataStore(pre.session_store_root, workspace="india")
+        try:
+            pins = runtime_module.LiveTablePins()
+            inputs = runtime_module._inputs(pre, store, pins)
+            hashes = {
+                **inputs.current_hashes(),
+                "cas_procedure_spec": verified.spec_sha256,
+                "cas_procedure_impl": verified.impl_sha256,
+            }
+            if hashes.get("params_sha256") != verified.params_sha256 or hashes.get("dataset_sha256") != verified.dataset_sha256:
+                raise qualify.QualifyRefused("QP_1_NOT_MET", field="params_sha256")
+            if (pre.root / pre.run_id).exists():
+                raise qualify.QualifyRefused("run_exists", field="run_id")
+            qualify.check_no_unresolved_aborts(pre.root, verified.resolved_aborts)
+            from .admission import open_simulation_ledger, simulation_ledger_path
+            ledger = open_simulation_ledger(pre.sim_root, pre.run_id, pre.seed)
+            try:
+                audit = runtime._orders.audit_all()
+                base_seq, base_sha = (audit[-1].seq, audit[-1].entry_sha256) if audit else (0, GENESIS)
+                identity = runtime._build
+                evidence, _reg = qualify.start_run(
+                    pre.root,
+                    run_id=pre.run_id,
+                    session_date=pre.run_start_session,
+                    registration_path=Path(args.registration),
+                    hashes=hashes,
+                    audit_base_seq=base_seq,
+                    audit_base_sha256=base_sha,
+                    window_start=pre.window_start,
+                    build_commit=identity.commit,
+                    orders_sha256=identity.orders_sha256,
+                    build_digest=identity.digest,
+                    mint_limits_sha256=mint_limits_sha256,
+                    requested_cas_procedure_version=args.cas_procedure_version,
+                    ledger_path=simulation_ledger_path(pre.sim_root, pre.run_id),
+                    forbidden=literals,
+                    **_git_checkers(_repo_root(args)),
+                )
+            finally:
+                ledger.close()
+            return {
+                "opened": pre.run_id, "run_class": "qualifying",
+                "registration_sha256": verified.registration_sha256,
+                "records": evidence.head()[0],
+            }
+        finally:
+            store.close()
+    finally:
+        _shutdown(runtime)
+
+
 def _default_runtime(args: argparse.Namespace) -> Any:
     """The production builders, reached through the ``runtime`` module attribute so a test can replace either."""
 
@@ -745,6 +936,14 @@ def main(
         if args.command == "verify-witness":
             _print(out, _verify_witness_command(args, forbidden_source))
             return EXIT_OK
+        if args.command == "qualify-check":
+            _print(out, _qualify_check_command(args))
+            return EXIT_OK
+        if args.command == "acceptance":
+            return _acceptance_command(args, out)
+        if args.command == "start-run":
+            _print(out, _start_run_command(args, runtime_factory, forbidden_source))
+            return EXIT_OK
         if args.command == "status":
             store = EvidenceStore.open(
                 args.root, run_id=args.run_id, session_id=session_id_for(args.session),
@@ -763,6 +962,8 @@ def main(
             return EXIT_OK
         runtime = (runtime_factory or _default_runtime)(args)
         runner: ShadowRunner = runtime.runner if hasattr(runtime, "runner") else runtime
+        if args.command == "decide" and getattr(args, "log", None):
+            runner._witness_log_path = Path(args.log)
         if args.command == "decide":
             report = runner.decide(args.session)
             decided = {"status": report.status, "stopped": report.stopped, "intents": report.intents,
@@ -803,7 +1004,8 @@ def main(
         return EXIT_REFUSED
     except (
         DecideRefused, OpenRunRefused, ReleaseRefused, ReplayCommandRefused, OrdersCheckRefused,
-        reconcile.ReviewRefused, policy.PolicyError,
+        reconcile.ReviewRefused, policy.PolicyError, qualify.QualifyRefused, acceptance.AcceptanceRefused,
+        WitnessMismatch,
     ) as exc:
         _print(out, {"refused": exc.code})
         return EXIT_ABORTED if exc.code == "run_aborted" else EXIT_REFUSED

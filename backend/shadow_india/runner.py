@@ -37,6 +37,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from brokers.breeze_gateway.errors import RelayError
@@ -85,7 +86,7 @@ from .admission import (
 )
 from .fills_port import CloseAttempt, CloseFill, price_close_fill, price_close_group
 from .report import build_report
-from .evidence import GENESIS, IST, EvidenceStore, RunManifest
+from .evidence import GENESIS, IST, EvidenceError, EvidenceStore, RunManifest, WitnessMismatch, verify_witness
 from .portfolio import (
     CORPORATE_ACTION_PAUSE,
     ExitProposal,
@@ -595,6 +596,86 @@ class CloseReport:
 # --- the runner ---------------------------------------------------------------------------------------------------
 
 
+def _recover_owed_mutation_abort(evidence: EvidenceStore) -> Optional[str]:
+    """Record the terminal abort owed by any stored ``mutation_check`` carrying ``abort_text`` (T-64-12, T-64-16).
+
+    ``ALLOWED_AFTER_ABORT`` forbids writing ``mutation_check`` after ``abort``, so ``close`` persists
+    ``mutation_check`` first. If the process crashes before writing ``abort``, the next ``decide``, ``close``,
+    or ``_record_mutation_check`` recovers the owed ``vm_challenge_or_success`` abort before continuing.
+    Returns ``abort_text`` only when it actually recorded a missing abort; returns ``None`` if nothing was owed
+    or the abort was already present.
+    """
+
+    records = evidence.records()
+    owed = next(
+        (str(r["abort_text"]) for r in records if r.get("kind") == "mutation_check" and r.get("abort_text")),
+        None,
+    )
+    if owed is None:
+        return None
+    if any(r.get("kind") == "abort" and r.get("event") == "vm_challenge_or_success" for r in records):
+        return None
+    policy.raise_event(evidence, "vm_challenge_or_success", owed)
+    return owed
+
+
+def _refuse_unless_qualifying_started(evidence: EvidenceStore) -> None:
+    """A qualifying run may decide or close only after ``start-run`` wrote ``qualifying_start``."""
+
+    if evidence.manifest.run_class != RUN_CLASS_QUALIFYING:
+        return
+    start = next((r for r in evidence.records() if r.get("kind") == "qualifying_start"), None)
+    if start is None:
+        raise DecideRefused("qualifying_start_missing")
+    pinned = evidence.manifest.hashes.get("coverage_registration_sha256")
+    if pinned is None or start.get("coverage_registration_sha256") != pinned:
+        raise DecideRefused("qualifying_start_mismatch")
+    version = evidence.manifest.cas_procedure_version
+    if start.get("cas_procedure_version") != version:
+        raise DecideRefused("cas_procedure_version_changed")
+    spec_pin = evidence.manifest.hashes.get(CAS_SPEC_PIN)
+    impl_pin = evidence.manifest.hashes.get(CAS_IMPL_PIN)
+    if start.get("spec_sha256") != spec_pin or start.get("impl_sha256") != impl_pin:
+        raise DecideRefused("cas_procedure_version_changed")
+
+
+def _refuse_unless_witnessed(
+    evidence: EvidenceStore, witness_log_path: Optional[Path], session: date
+) -> None:
+    """Registered runs verify every earlier session's pasted ``(seq, head)`` before decide."""
+
+    records = evidence.records()
+    if not any(r.get("kind") == "qualifying_start" for r in records):
+        return
+    current = session_id_for(session)
+    earlier_closes = [
+        record for record in records
+        if record.get("kind") == "session_close" and record.get("session_id") != current
+    ]
+    if not earlier_closes:
+        return
+    if witness_log_path is None or not witness_log_path.is_file():
+        raise DecideRefused("witness_unverified")
+    try:
+        text = witness_log_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DecideRefused("witness_unverified") from exc
+    try:
+        verified = {
+            (seq, head)
+            for seq, head in verify_witness(
+                evidence.run_dir.parent, evidence.manifest.run_id, text, min_heads=1
+            )
+        }
+    except (WitnessMismatch, EvidenceError) as exc:
+        raise DecideRefused("witness_unverified") from exc
+    for close in earlier_closes:
+        seq = close.get("seq")
+        head = close.get("entry_sha256")
+        if not isinstance(seq, int) or not isinstance(head, str) or (seq, head) not in verified:
+            raise DecideRefused("witness_unverified")
+
+
 class ShadowRunner:
     def __init__(
         self,
@@ -614,9 +695,11 @@ class ShadowRunner:
         clock: Callable[[], datetime],
         build: VmBuild,
         mint_limits_sha256: str,
+        witness_log_path: Optional[Any] = None,
     ) -> None:
         self._build = checked_build(build)
         self._mint_limits_sha256 = mint_limits_sha256
+        self._witness_log_path = Path(witness_log_path) if witness_log_path is not None else None
         self._evidence = evidence
         self._adapter = adapter
         self._ledger: ExecutionLedger = adapter.ledger
@@ -648,12 +731,14 @@ class ShadowRunner:
         return state.aborted or any(p.scope == policy.SCOPE_ALL for p in state.open_pauses)
 
     def _refuse_unless_decidable(self, session: date, *, require_cas: bool = True) -> None:
+        _recover_owed_mutation_abort(self._evidence)
         self._state().require(policy.STEP_READ_ONLY)  # an abort refuses everything, with RunAborted
         review = reconcile.refusal_for_decide(self._evidence.records())
         if review is not None:
             raise DecideRefused(review)
-        if self._evidence.manifest.run_class == RUN_CLASS_QUALIFYING:
-            raise DecideRefused("run_class_qualifying")
+        _refuse_unless_qualifying_started(self._evidence)
+        if require_cas:
+            _refuse_unless_witnessed(self._evidence, getattr(self, "_witness_log_path", None), session)
         if self._evidence.session_id != session_id_for(session):
             raise DecideRefused("session_id_mismatch")
         start = self._run_start()
@@ -668,6 +753,22 @@ class ShadowRunner:
         health = self._health.health()
         if getattr(health, "state", None) != "active" or getattr(health, "egress_ok", None) is not True:
             raise DecideRefused("relay_not_active")
+
+    def _qualifying_start(self) -> Mapping[str, Any] | None:
+        for record in self._evidence.records():
+            if record.get("kind") == "qualifying_start":
+                return record
+        return None
+
+    def _refuse_unless_qualifying_started(self) -> None:
+        """A qualifying run may decide or close only after ``start-run`` wrote ``qualifying_start``."""
+
+        _refuse_unless_qualifying_started(self._evidence)
+
+    def _refuse_unless_witnessed(self, session: date) -> None:
+        """Registered runs verify every earlier session's pasted ``(seq, head)`` before decide."""
+
+        _refuse_unless_witnessed(self._evidence, getattr(self, "_witness_log_path", None), session)
 
     def _run_start(self) -> date:
         for record in self._evidence.records():
@@ -1198,6 +1299,8 @@ class ShadowRunner:
 
     def close(self, session: date) -> CloseReport:
         report = CloseReport(session)
+        _refuse_unless_qualifying_started(self._evidence)
+        _recover_owed_mutation_abort(self._evidence)
         state = self._state()
         if state.aborted:
             report.outcome = "aborted"
@@ -1546,6 +1649,9 @@ class ShadowRunner:
         day = session.isoformat()
         records = self._evidence.records()
         if any(r.get("kind") == "mutation_check" and r.get("as_of_date") == day for r in records):
+            owed = _recover_owed_mutation_abort(self._evidence)
+            if owed is not None:
+                raise RunnerAbort(owed)
             return
         paged = self._paged_audit()
         if paged is None:
@@ -2116,6 +2222,7 @@ def assemble(
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     mint_timeout: timedelta = timedelta(seconds=10),
     adapter: Optional[ShadowAdmissionAdapter] = None,
+    witness_log_path: Optional[Any] = None,
 ) -> ShadowRunner:
     """Wire the runner over an opened run. The audit base and the cadence anchor come from the evidence, not the caller."""
 
@@ -2137,7 +2244,7 @@ def assemble(
     return ShadowRunner(
         evidence=evidence, adapter=adapter, portfolio=portfolio, preparation=preparation, mint=mint, reader=reader,
         identity=identity, base_inputs=base_inputs, pins=pins, ports=ports, health=health, instruments=instruments,
-        clock=clock, build=build, mint_limits_sha256=mint_limits_sha256,
+        clock=clock, build=build, mint_limits_sha256=mint_limits_sha256, witness_log_path=witness_log_path,
     )
 
 

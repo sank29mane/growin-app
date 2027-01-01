@@ -856,6 +856,15 @@ GOOD: dict[str, dict[str, Any]] = {
     "run_start": {
         "run_start_session": "2026-10-22", "audit_base_seq": 0, "audit_base_sha256": "0" * 64, "window_start": "2026-04-01",
     },
+    "qualifying_start": {
+        "coverage_registration_sha256": sha("reg"),
+        "cas_procedure_version": 1,
+        "spec_sha256": sha("spec"),
+        "impl_sha256": sha("impl"),
+        "params_sha256": sha("params"),
+        "dataset_sha256": sha("dataset"),
+        "schedule_sha256": sha("schedule"),
+    },
     "vm_intent": {**INTENT, "vm_intent_id": "i" + "a" * 40, "vm_intent_sha256": sha("v")},
     "vm_build": {
         "commit": "a" * 40, "orders_sha256": {"intent.py": sha("intent.py")}, "digest": sha("digest"),

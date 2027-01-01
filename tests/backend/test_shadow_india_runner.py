@@ -783,7 +783,143 @@ def test_decide_refuses_a_qualifying_run(tmp_path, vm, monkeypatch):
     try:
         with pytest.raises(DecideRefused) as caught:
             built.decide()
-        assert caught.value.code == "run_class_qualifying" and vm.http.order_calls() == []
+        assert caught.value.code == "qualifying_start_missing" and vm.http.order_calls() == []
+        with pytest.raises(DecideRefused) as closed:
+            built.runner.close(S)
+        assert closed.value.code == "qualifying_start_missing"
+    finally:
+        built.ledger.close()
+
+
+def test_registered_decide_refuses_when_the_previous_witness_row_is_missing(tmp_path, vm, monkeypatch):
+    """Witness before decide: a registered qualifying run refuses ``decide`` when an earlier close has no matching pasted head."""
+
+    monkeypatch.setattr(runner_module, "evaluate_session", Script())
+    built = build_world(tmp_path, vm, run_class="qualifying")
+    try:
+        manifest_path = built.evidence.run_dir / "manifest.json"
+        manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_doc["hashes"]["coverage_registration_sha256"] = "c" * 64
+        body = {k: v for k, v in manifest_doc.items() if k != "manifest_sha256"}
+        manifest_doc["manifest_sha256"] = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        manifest_path.write_text(json.dumps(manifest_doc, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        built.evidence = EvidenceStore.open(built.root, run_id=RUN, session_id=session_id_for(S))
+        built.runner._evidence = built.evidence
+        start = {
+            "coverage_registration_sha256": "c" * 64,
+            "cas_procedure_version": built.evidence.manifest.cas_procedure_version,
+            "spec_sha256": built.evidence.manifest.hashes["cas_procedure_spec"],
+            "impl_sha256": built.evidence.manifest.hashes["cas_procedure_impl"],
+            "params_sha256": HASHES["params_sha256"],
+            "dataset_sha256": HASHES["dataset_sha256"],
+            "schedule_sha256": "d" * 64,
+        }
+        built.evidence.append("qualifying_start", start)
+        prev = EvidenceStore.open(built.root, run_id=RUN, session_id=session_id_for(date(2026, 10, 21)))
+        prev.append("session_close", {"outcome": "ok"})
+        log = tmp_path / "witness.md"
+        log.write_text("no pasted head for the earlier close\n", encoding="utf-8")
+        built.runner._witness_log_path = log
+        with pytest.raises(DecideRefused) as caught:
+            built.decide()
+        assert caught.value.code == "witness_unverified" and vm.http.order_calls() == []
+        # Pasting the earlier close's exact witness head clears the witness gate.
+        log.write_text(prev.witness_line() + "\n", encoding="utf-8")
+        built.runner._refuse_unless_witnessed(S)
+    finally:
+        built.ledger.close()
+
+
+def test_witness_before_decide_refuses_a_missing_earlier_row(tmp_path):
+    from shadow_india.evidence import EvidenceStore
+    from shadow_india.runner import ShadowRunner
+
+    root = tmp_path / "evidence"
+    store = EvidenceStore.create(
+        root, run_id="run64", run_class="qualifying", session_id="s-20261022",
+        hashes={
+            "params_sha256": "b" * 64, "dataset_sha256": "c" * 64,
+            "cas_procedure_spec": "d" * 64, "cas_procedure_impl": "e" * 64,
+            "coverage_registration_sha256": "f" * 64,
+        },
+        holdout_dated_inputs=True, cas_procedure_version=1,
+    )
+    store.append("qualifying_start", {
+        "coverage_registration_sha256": "f" * 64, "cas_procedure_version": 1,
+        "spec_sha256": "d" * 64, "impl_sha256": "e" * 64, "params_sha256": "b" * 64,
+        "dataset_sha256": "c" * 64, "schedule_sha256": "a" * 64,
+    })
+    store.append("session_close", {"outcome": "ok"})
+    log = tmp_path / "witness.md"
+    log.write_text("session closed with no pasted witness line\n", encoding="utf-8")
+    runner = ShadowRunner.__new__(ShadowRunner)
+    runner._evidence = store
+    runner._witness_log_path = log
+    with pytest.raises(DecideRefused) as caught:
+        runner._refuse_unless_witnessed(date(2026, 10, 23))
+    assert caught.value.code == "witness_unverified"
+
+
+def test_close_crash_after_mutation_check_recovers_owed_abort_on_reopen(tmp_path, vm, monkeypatch):
+    """T-64-12 / T-64-16: a crash between persisting ``mutation_check`` with ``abort_text`` and writing the
+    terminal ``abort`` must still record ``vm_challenge_or_success`` on the next ``close`` or ``decide``."""
+
+    monkeypatch.setattr(runner_module, "evaluate_session", Script())
+    built = build_world(tmp_path, vm)
+    try:
+        def crash_before_abort(_verdict):
+            raise RuntimeError("simulated crash before abort write")
+
+        monkeypatch.setattr(built.runner, "_abort_if_authorize", crash_before_abort)
+        monkeypatch.setattr(built.runner, "_paged_audit", lambda: ([], True))
+        monkeypatch.setattr(
+            runner_module.reconcile,
+            "classify_mutation",
+            lambda _facts, _lines: runner_module.reconcile.MutationVerdict(
+                False, "authorize_seen", "authorize_seen"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            built.runner._record_mutation_check(S)
+        assert any(
+            r.get("kind") == "mutation_check" and r.get("abort_text") == "authorize_seen"
+            for r in built.evidence.records()
+        )
+        assert not policy.run_state(built.evidence).aborted
+
+        again = built.rebuild()
+        built = again
+        closed = again.runner.close(S)
+        assert closed.outcome == "aborted"
+        aborts = [r for r in again.evidence.records() if r.get("kind") == "abort"]
+        assert [(r["event"], r["reason"]) for r in aborts] == [("vm_challenge_or_success", "authorize_seen")]
+        assert policy.run_state(again.evidence).aborted
+        # A subsequent close does not duplicate the abort record.
+        again.runner.close(S)
+        assert len([r for r in again.evidence.records() if r.get("kind") == "abort"]) == 1
+    finally:
+        built.ledger.close()
+
+
+def test_decide_after_mutation_check_crash_recovers_owed_abort_and_refuses(tmp_path, vm, monkeypatch):
+    """T-64-12 / T-64-16: ``decide`` after a crash between ``mutation_check`` and ``abort`` records the
+    terminal abort and raises ``RunAborted`` with zero VM order calls."""
+
+    monkeypatch.setattr(runner_module, "evaluate_session", Script())
+    built = build_world(tmp_path, vm)
+    try:
+        verdict = runner_module.reconcile.MutationVerdict(False, "authorize_seen", "authorize_seen")
+        built.runner._write_mutation_check(S.isoformat(), verdict)
+        assert not policy.run_state(built.evidence).aborted
+        again = built.rebuild()
+        built = again
+        with pytest.raises(policy.RunAborted):
+            again.decide()
+        aborts = [r for r in again.evidence.records() if r.get("kind") == "abort"]
+        assert [(r["event"], r["reason"]) for r in aborts] == [("vm_challenge_or_success", "authorize_seen")]
+        assert vm.http.order_calls() == []
     finally:
         built.ledger.close()
 
