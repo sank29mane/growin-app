@@ -96,13 +96,14 @@ struct GoalPlannerView: View {
                         Spacer()
                         
                         HStack(spacing: 4) {
-                            Text("£")
-                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                            Text(StageCeiling.formatINR(0, fractionDigits: 0).prefix(1))
+                                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(Color.textSecondary)
-                            TextField("Amount", value: $viewModel.capital, format: .number)
+                            TextField("Amount", value: $viewModel.capital, format: .number.locale(Locale(identifier: "en_IN")))
                                 .multilineTextAlignment(.trailing)
                                 .textFieldStyle(.plain)
-                                .font(.system(size: 28, weight: .heavy, design: .rounded))
+                                .font(.system(size: 28, weight: .heavy, design: .monospaced))
                                 .foregroundStyle(.white)
                                 .frame(width: 160)
                                 .accessibilityLabel("Initial Capital Amount")
@@ -118,7 +119,7 @@ struct GoalPlannerView: View {
                         )
                     }
                     
-                    CustomSlider(value: $viewModel.capital, range: 100...100000, step: 500)
+                    CustomSlider(value: $viewModel.capital, range: 100...StageCeiling.inr, step: 500)
                 }
                 
                 Divider().background(Color.white.opacity(0.05))
@@ -131,7 +132,7 @@ struct GoalPlannerView: View {
                         
                         HStack {
                             Text("\(Int(viewModel.targetReturn))%")
-                                .font(.system(size: 24, weight: .bold, design: .rounded))
+                                .font(.system(size: 24, weight: .bold, design: .monospaced))
                             Spacer()
                             Stepper("Target Return Percentage", value: $viewModel.targetReturn, in: 2...50)
                                 .labelsHidden()
@@ -150,7 +151,7 @@ struct GoalPlannerView: View {
                         
                         HStack {
                             Text("\(Int(viewModel.durationYears))Y")
-                                .font(.system(size: 24, weight: .bold, design: .rounded))
+                                .font(.system(size: 24, weight: .bold, design: .monospaced))
                             Spacer()
                             Stepper("Investment Horizon Years", value: $viewModel.durationYears, in: 1...30)
                                 .labelsHidden()
@@ -376,7 +377,7 @@ struct GrowthChart: View {
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(.white.opacity(0.05))
                 AxisValueLabel() {
                     if let val = value.as(Double.self) {
-                        Text("£\(Int(val/1000))k")
+                        Text(StageCeiling.formatINR(val, fractionDigits: 0))
                             .premiumTypography(.overline)
                             .font(.system(size: 8))
                     }
@@ -434,18 +435,18 @@ struct FeasibilityGauge: View {
                 .trim(from: 0, to: score)
                 .stroke(
                     LinearGradient(
-                        colors: [Color.stitchNeonYellow, Color.stitchNeonGreen],
+                        colors: [Color.stitchNeonYellow, Color.pnlUp],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
                     style: StrokeStyle(lineWidth: 10, lineCap: .round)
                 )
                 .rotationEffect(.degrees(-90))
-                .shadow(color: Color.stitchNeonGreen.opacity(0.3), radius: 8)
+                .shadow(color: Color.pnlUp.opacity(0.3), radius: 8)
             
             VStack(spacing: -2) {
                 Text("\(Int(score * 100))%")
-                    .font(.system(size: 24, weight: .heavy, design: .rounded))
+                    .font(.system(size: 24, weight: .heavy, design: .monospaced))
                     .foregroundStyle(.white)
                 Text("SCORE")
                     .premiumTypography(.overline)
@@ -487,7 +488,7 @@ struct AssetAllocationList: View {
                         let weight = Double(truncating: inst.weight as NSNumber)
                         Text("\(Int(weight * 100))%")
                             .premiumTypography(.title)
-                            .foregroundStyle(Color.stitchNeonGreen)
+                            .foregroundStyle(Color.pnlUp)
                         Text(inst.category)
                             .premiumTypography(.overline)
                             .font(.system(size: 8))

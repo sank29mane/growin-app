@@ -24,7 +24,7 @@ struct ExecutionPanelView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("EXECUTION PROTOCOL")
                         .font(SovereignTheme.Fonts.spaceGrotesk(size: 10, weight: .bold))
-                        .foregroundStyle(Color.brutalChartreuse)
+                        .foregroundStyle(Color.brutalOffWhite)
                     
                     if let asset = asset {
                         Text(asset.ticker)
@@ -73,7 +73,7 @@ struct ExecutionPanelView: View {
                                         .font(SovereignTheme.Fonts.spaceGrotesk(size: 12, weight: .bold))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 12)
-                                        .background(orderType == type ? Color.brutalChartreuse : Color.clear)
+                                        .background(orderType == type ? Color.brutalOffWhite : Color.clear)
                                         .foregroundStyle(orderType == type ? Color.black : Color.brutalOffWhite)
                                         .border(SovereignTheme.Colors.technicalBorder, width: 0.5)
                                 }
@@ -97,7 +97,7 @@ struct ExecutionPanelView: View {
                             TextField("0.00", text: $quantity)
                                 .textFieldStyle(.plain)
                                 .font(SovereignTheme.Fonts.monacoTechnical(size: 24))
-                                .foregroundStyle(Color.brutalChartreuse)
+                                .foregroundStyle(Color.brutalOffWhite)
                                 .padding(16)
                                 .background(Color.black.opacity(0.3))
                                 .border(SovereignTheme.Colors.technicalBorder, width: 1)
@@ -130,12 +130,12 @@ struct ExecutionPanelView: View {
                         HStack {
                             Text("AI RISK CALIBRATION")
                                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 10, weight: .bold))
-                                .foregroundStyle(Color.brutalChartreuse)
+                                .foregroundStyle(Color.brutalOffWhite)
                             Spacer()
                             Button(action: { showStrategyOverlay.toggle() }) {
                                 Image(systemName: "info.circle")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(Color.brutalChartreuse)
+                                    .foregroundStyle(Color.brutalOffWhite)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Strategy Parameters Info")
@@ -165,12 +165,12 @@ struct ExecutionPanelView: View {
                                     .controlSize(.small)
                                 Text("EXECUTING ARCHIVAL TRACE...")
                                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 10, weight: .bold))
-                                    .foregroundStyle(Color.brutalChartreuse)
+                                    .foregroundStyle(Color.brutalOffWhite)
                             }
                             .frame(height: 50)
                             .frame(maxWidth: .infinity)
-                            .background(Color.brutalChartreuse.opacity(0.1))
-                            .border(Color.brutalChartreuse, width: 1)
+                            .background(Color.brutalOffWhite.opacity(0.1))
+                            .border(Color.brutalOffWhite, width: 1)
                         } else {
                             SovereignSlideToConfirm(isConfirmed: $isConfirmed) {
                                 // Trigger actual backend execution
@@ -226,7 +226,7 @@ private struct StrategyOverlayView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text("STRATEGY PARAMETERS")
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 12, weight: .bold))
-                    .foregroundStyle(Color.brutalChartreuse)
+                    .foregroundStyle(Color.brutalOffWhite)
                 
                 VStack(alignment: .leading, spacing: 12) {
                     Text("The Sovereign AI has calibrated this entry based on current LSE Leveraged ETF liquidity and M4 Pro local inference results.")
@@ -260,7 +260,7 @@ private struct StrategyOverlayView: View {
             }
             .padding(24)
             .background(Color.brutalCharcoal)
-            .border(Color.brutalChartreuse.opacity(0.5), width: 1)
+            .border(Color.brutalOffWhite.opacity(0.5), width: 1)
             .frame(width: 280, height: 350)
         }
     }

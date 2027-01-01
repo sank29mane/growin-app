@@ -62,7 +62,7 @@ struct InteractiveChartView: View, Equatable {
                         if showTTMIndicator {
                             Image(systemName: "brain")
                                 .font(.caption2)
-                                .foregroundStyle(.green.opacity(0.8))
+                                .foregroundStyle(.pnlUp.opacity(0.8))
                         }
                     }
                 }
@@ -73,20 +73,20 @@ struct InteractiveChartView: View, Equatable {
             // Enhanced Legend with TTM indicator
             HStack(spacing: 12) {
                 LegendItem(label: "History", color: Color.blue, dashed: false)
-                LegendItem(label: "TTM-R2 Forecast", color: Color.green, dashed: true)
+                LegendItem(label: "TTM-R2 Forecast", color: Color.pnlUp, dashed: true)
                 if showTTMIndicator && hasTTMData {
                     HStack(spacing: 4) {
                         Image(systemName: "brain.fill")
                             .font(.caption)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(.pnlUp)
                         Text("AI")
                             .font(.caption2)
                             .fontWeight(.bold)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(.pnlUp)
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.green.opacity(0.1))
+                    .background(.pnlUp.opacity(0.1))
                     .cornerRadius(8)
                 }
             }
@@ -114,7 +114,7 @@ struct InteractiveChartView: View, Equatable {
                     y: .value("Price", Double(truncating: item.close as NSNumber)),
                     series: .value("Type", "TTM Forecast")
                 )
-                .foregroundStyle(Color.green)
+                .foregroundStyle(Color.pnlUp)
                 .lineStyle(StrokeStyle(lineWidth: 3, dash: [8, 4]))
                 .interpolationMethod(.catmullRom)
             }
@@ -151,7 +151,7 @@ struct InteractiveChartView: View, Equatable {
                                     .fontWeight(.bold)
                                 Text(isTTMData ? "TTM-R2 Forecast" : "Historical")
                                     .font(.caption2)
-                                    .foregroundStyle(isTTMData ? .green : .blue)
+                                    .foregroundStyle(isTTMData ? .pnlUp : .blue)
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)

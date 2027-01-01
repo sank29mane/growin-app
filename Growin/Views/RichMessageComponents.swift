@@ -93,7 +93,7 @@ struct IntelligenceTraceView: View, Equatable {
                             agent: "ForecastingAgent",
                             status: "PREDICTED",
                             icon: "brain.head.profile",
-                            color: .green,
+                            color: .pnlUp,
                             detail: "Trend: \(forecast.trend)"
                         )
                     }
@@ -282,9 +282,9 @@ struct RiskGovernanceCard: View, Equatable {
     
     var riskColor: Color {
         switch risk.systemicRiskLevel {
-        case "EXTREME": return .red
+        case "EXTREME": return .pnlDown
         case "ELEVATED": return .orange
-        default: return .green
+        default: return .pnlUp
         }
     }
     
@@ -355,8 +355,8 @@ struct WhaleCard: View, Equatable {
     
     var impactColor: Color {
         switch whale.sentimentImpact {
-        case "BULLISH": return .green
-        case "BEARISH": return .red
+        case "BULLISH": return .pnlUp
+        case "BEARISH": return .pnlDown
         default: return .indigo
         }
     }
@@ -373,8 +373,8 @@ struct WhaleCard: View, Equatable {
                         .font(.system(size: 8, weight: .bold))
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
-                        .background(.red.opacity(0.2))
-                        .foregroundStyle(.red)
+                        .background(.pnlDown.opacity(0.2))
+                        .foregroundStyle(.pnlDown)
                         .cornerRadius(4)
                 }
             }
@@ -454,8 +454,8 @@ struct SentimentCard: View, Equatable {
     
     var color: Color {
         switch research.sentimentLabel {
-        case "BULLISH": return .green
-        case "BEARISH": return .red
+        case "BULLISH": return .pnlUp
+        case "BEARISH": return .pnlDown
         default: return .gray
         }
     }
@@ -572,7 +572,7 @@ struct TechnicalCard: View, Equatable {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(signal.contains("BULLISH") ? Color.green : Color.red)
+                        .background(signal.contains("BULLISH") ? Color.pnlUp : Color.pnlDown)
                         .cornerRadius(4)
                 }
             }
@@ -623,7 +623,7 @@ struct PortfolioSnapshotCard: View, Equatable {
                         .foregroundStyle(.secondary)
                     Text(String(format: "%+.2f%%", (portfolio.pnlPercent ?? 0.0) * 100))
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle((portfolio.pnlPercent ?? 0.0) >= 0 ? .green : .red)
+                        .foregroundStyle((portfolio.pnlPercent ?? 0.0) >= 0 ? .pnlUp : .pnlDown)
                 }
                 
                 Spacer()
@@ -727,8 +727,8 @@ struct TradeProposalCard: View, Equatable {
     
     var actionColor: Color {
         switch proposal.action.uppercased() {
-        case "BUY": return .green
-        case "SELL": return .red
+        case "BUY": return .pnlUp
+        case "SELL": return .pnlDown
         case "REBALANCE": return .blue
         default: return .orange
         }
@@ -835,9 +835,9 @@ struct TradeProposalCard: View, Equatable {
                         .font(.system(size: 12, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(Color.green.opacity(0.15))
-                        .foregroundStyle(.green)
-                        .border(Color.green.opacity(0.3), width: 1)
+                        .background(Color.pnlUp.opacity(0.15))
+                        .foregroundStyle(.pnlUp)
+                        .border(Color.pnlUp.opacity(0.3), width: 1)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Approve \(proposal.action) for \(proposal.ticker)")
@@ -852,9 +852,9 @@ struct TradeProposalCard: View, Equatable {
                         .font(.system(size: 12, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(Color.red.opacity(0.15))
-                        .foregroundStyle(.red)
-                        .border(Color.red.opacity(0.3), width: 1)
+                        .background(Color.pnlDown.opacity(0.15))
+                        .foregroundStyle(.pnlDown)
+                        .border(Color.pnlDown.opacity(0.3), width: 1)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Reject \(proposal.action) for \(proposal.ticker)")
@@ -869,7 +869,7 @@ struct TradeProposalCard: View, Equatable {
                         Text("PROPOSAL \(proposal.status ?? "")")
                     }
                     .font(.system(size: 12, weight: .black))
-                    .foregroundStyle(proposal.status == "APPROVED" ? .green : .red)
+                    .foregroundStyle(proposal.status == "APPROVED" ? .pnlUp : .pnlDown)
                     .padding(.vertical, 8)
                     .padding(.horizontal, 16)
                     .background(Color.white.opacity(0.05))

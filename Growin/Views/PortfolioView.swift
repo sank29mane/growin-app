@@ -86,7 +86,7 @@ struct MetricGrid: View {
                     title: "Net Profit",
                     value: "£\(netProfit.formatted(.number.precision(.fractionLength(2))))",
                     icon: "waveform.path.ecg",
-                    color: netProfit >= 0 ? .stitchNeonGreen : .growinRed
+                    color: netProfit >= 0 ? .pnlUp : .pnlDown
                 )
                 
                 MiniMetricCard(
@@ -274,10 +274,10 @@ struct PositionDeepCard: View {
                         .foregroundStyle(.white)
                     
                     let pnl = position.ppl ?? Decimal(0)
-                    Text("\(pnl >= 0 ? "+" : "")£\(pnl.formatted(.number.precision(.fractionLength(2))))")
+                    Text("\(pnl >= 0 ? "+" : "−")£\(pnl.formatted(.number.precision(.fractionLength(2))))")
                         .premiumTypography(.caption)
                         .fontWeight(.bold)
-                        .foregroundStyle(pnl >= 0 ? Color.stitchNeonGreen : .growinRed)
+                        .foregroundStyle(pnl >= 0 ? Color.pnlUp : .pnlDown)
                 }
             }
         }
@@ -444,7 +444,7 @@ struct PerformanceLineChart: View {
                     AxisGridLine(stroke: StrokeStyle(dash: [2, 4])).foregroundStyle(.white.opacity(0.1))
                     AxisValueLabel() {
                         if let doubleValue = value.as(Double.self) {
-                            Text(doubleValue, format: .currency(code: "GBP").precision(.fractionLength(0)))
+                            Text(doubleValue, format: .currency(code: "GBP").locale(Locale(identifier: "en_IN")).precision(.fractionLength(0)))
                                 .font(.system(size: 8, weight: .bold))
                                 .foregroundStyle(.secondary)
                         }
@@ -513,7 +513,7 @@ extension PortfolioView {
                     }
                 }) {
                     let isSelected = viewModel.strategyPersona == persona
-                    let color = isSelected ? (persona == "defensive" ? Color.stitchNeonGreen : Color.stitchNeonIndigo) : Color.secondary
+                    let color = isSelected ? (persona == "defensive" ? Color.pnlUp : Color.stitchNeonIndigo) : Color.secondary
                     
                     Image(systemName: persona == "defensive" ? "shield.fill" : "bolt.fill")
                         .font(.system(size: 10))

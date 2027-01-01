@@ -7,12 +7,12 @@ struct PaperOperationsBlockingSlot: View {
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             Rectangle()
-                .fill(blocked ? Color.growinRed : Color.white.opacity(0.15))
+                .fill(blocked ? Color.pnlDown : Color.white.opacity(0.15))
                 .frame(width: 4)
 
             Text(copy)
                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                .foregroundStyle(blocked ? Color.growinRed : Color.brutalOffWhite)
+                .foregroundStyle(blocked ? Color.pnlDown : Color.brutalOffWhite)
                 .lineLimit(nil)
                 .lineSpacing(8)
                 .fixedSize(horizontal: false, vertical: true)

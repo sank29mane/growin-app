@@ -78,7 +78,7 @@ struct PracticeApprovalsView: View {
             if let statusMessage {
                 Text(statusMessage)
                     .font(.caption)
-                    .foregroundStyle(statusIsError ? .red : .green)
+                    .foregroundStyle(statusIsError ? .pnlDown : .pnlUp)
             }
 
             Button {

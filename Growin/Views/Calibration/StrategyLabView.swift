@@ -24,7 +24,7 @@ struct StrategyLabView: View {
                         
                         Text("PPO ENGINE STABILITY VERIFICATION // PHASE 40")
                             .font(SovereignTheme.Fonts.spaceGrotesk(size: 10))
-                            .foregroundStyle(Color.brutalChartreuse)
+                            .foregroundStyle(Color.brutalOffWhite)
                     }
                     
                     Spacer()
@@ -32,7 +32,7 @@ struct StrategyLabView: View {
                     VStack(alignment: .trailing, spacing: 4) {
                         Text("CALIBRATION_READY")
                             .font(SovereignTheme.Fonts.monacoTechnical(size: 9))
-                            .foregroundStyle(Color.brutalChartreuse)
+                            .foregroundStyle(Color.brutalOffWhite)
                         
                         Text("SOTERIA_NODE_01")
                             .font(SovereignTheme.Fonts.monacoTechnical(size: 9))
@@ -60,7 +60,7 @@ struct StrategyLabView: View {
                                             y: .value("Reward", point.reward)
                                         )
                                         .interpolationMethod(.monotone)
-                                        .foregroundStyle(Color.brutalChartreuse)
+                                        .foregroundStyle(Color.brutalOffWhite)
                                         
                                         AreaMark(
                                             x: .value("Step", point.step),
@@ -69,7 +69,7 @@ struct StrategyLabView: View {
                                         .interpolationMethod(.monotone)
                                         .foregroundStyle(
                                             LinearGradient(
-                                                colors: [Color.brutalChartreuse.opacity(0.1), .clear],
+                                                colors: [Color.brutalOffWhite.opacity(0.1), .clear],
                                                 startPoint: .top,
                                                 endPoint: .bottom
                                             )
@@ -180,11 +180,11 @@ private struct ParameterSlider: View {
                 
                 Text(String(format: format, value))
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 12, weight: .bold))
-                    .foregroundStyle(Color.brutalChartreuse)
+                    .foregroundStyle(Color.brutalOffWhite)
             }
             
             Slider(value: $value, in: range)
-                .tint(Color.brutalChartreuse)
+                .tint(Color.brutalOffWhite)
         }
     }
 }

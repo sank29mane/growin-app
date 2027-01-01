@@ -4,7 +4,7 @@ import Charts
 struct StockChartView: View {
     @State var viewModel: StockChartViewModel
     @State private var selectedPoint: ChartDataPoint?
-    @State private var chartColor: Color = .green
+    @State private var chartColor: Color = .pnlUp
     
     let timeframes = ["1Day", "1Week", "1Month", "3Month", "1Year", "Max"]
     
@@ -37,7 +37,7 @@ struct StockChartView: View {
                         Image(systemName: "exclamationmark.shield.fill")
                             .foregroundStyle(Color.growinAccent)
                         Text(viewModel.providerNotificationMessage)
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
                         Spacer()
                         Button(action: { viewModel.showProviderNotification = false }) {
                             Image(systemName: "xmark")
@@ -92,7 +92,7 @@ struct StockChartView: View {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
                     if let selected = selectedPoint {
-                        Text(selected.close, format: .currency(code: viewModel.currency))
+                        Text(selected.close, format: .currency(code: viewModel.currency).locale(Locale(identifier: "en_IN")))
                             .premiumTypography(.heading)
                         
                         HStack(spacing: 8) {
@@ -102,7 +102,7 @@ struct StockChartView: View {
                         }
                         .premiumTypography(.overline)
                     } else if let last = viewModel.chartData.last {
-                        Text(last.close, format: .currency(code: viewModel.currency))
+                        Text(last.close, format: .currency(code: viewModel.currency).locale(Locale(identifier: "en_IN")))
                             .premiumTypography(.heading)
 
                         if let first = viewModel.chartData.first {
@@ -115,13 +115,13 @@ struct StockChartView: View {
                                 
                                 let changeVal = Double(truncating: change as NSNumber)
                                 let percentVal = Double(truncating: percent as NSNumber)
-                                Text("\(change >= 0 ? "+" : "")\(String(format: "%.2f", changeVal)) (\(String(format: "%.2f", percentVal))%)")
+                                Text("\(change >= 0 ? "+" : "−")\(String(format: "%.2f", changeVal)) (\(String(format: "%.2f", percentVal))%)")
                             }
                             .premiumTypography(.title)
-                            .foregroundStyle(change >= 0 ? Color.stitchNeonGreen : Color.growinRed)
+                            .foregroundStyle(change >= 0 ? Color.pnlUp : Color.pnlDown)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background((change >= 0 ? Color.stitchNeonGreen : Color.growinRed).opacity(0.1))
+                            .background((change >= 0 ? Color.pnlUp : Color.pnlDown).opacity(0.1))
                             .clipShape(Capsule())
                             .glassEffect(.thin.interactive())
                         }
@@ -312,7 +312,7 @@ struct StockChartView: View {
     
     private func updateChartColor() {
         guard let first = viewModel.chartData.first, let last = viewModel.chartData.last else { return }
-        chartColor = last.close >= first.close ? Color.stitchNeonGreen : Color.growinRed
+        chartColor = last.close >= first.close ? Color.pnlUp : Color.pnlDown
     }
     
     private func tfShort(_ tf: String) -> String {

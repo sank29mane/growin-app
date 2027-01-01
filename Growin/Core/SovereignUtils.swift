@@ -17,26 +17,24 @@ public enum SovereignUtils {
     }
     
     /// Formats currency with high-precision accounting rules.
-    /// Ex: $1,482,094.62
+    /// Ex: ₹1,482,094.62
     public static func formatCurrency(_ value: Double) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
-        formatter.currencySymbol = "$"
-        formatter.maximumFractionDigits = 2
-        formatter.minimumFractionDigits = 2
-        return formatter.string(from: NSNumber(value: value)) ?? "$0.00"
+        StageCeiling.formatINR(value, fractionDigits: 2)
     }
     
-    /// Formats P/L with explicit sign tracers (+/-).
+    /// Formats P/L with explicit sign tracers (+/−).
     public static func formatPL(_ value: Double) -> String {
-        let prefix = value >= 0 ? "+" : ""
-        return "\(prefix)\(formatCurrency(value))"
+        StageCeiling.signedINR(value, fractionDigits: 2)
     }
     
     /// Formats percentages with explicit sign and 2 decimal precision.
     public static func formatPercentage(_ value: Double) -> String {
-        let prefix = value >= 0 ? "+" : ""
-        return "\(prefix)\(String(format: "%.2f", value))%"
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_IN")
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        let digits = formatter.string(from: NSNumber(value: abs(value))) ?? String(format: "%.2f", abs(value))
+        return value >= 0 ? "+\(digits)%" : "−\(digits)%"
     }
     
     /// Formats large volumes/market caps into human-readable technical chunks (T, B, M).

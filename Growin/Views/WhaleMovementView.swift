@@ -86,8 +86,8 @@ struct SentimentPill: View {
     
     private var color: Color {
         switch sentiment.uppercased() {
-        case "BULLISH": return Color.stitchNeonGreen
-        case "BEARISH": return Color.growinRed
+        case "BULLISH": return Color.pnlUp
+        case "BEARISH": return Color.pnlDown
         default: return .secondary
         }
     }

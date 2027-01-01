@@ -30,7 +30,7 @@ struct IntelligentConsoleView: View {
                     .padding(.top, 24)
 
                     if !backendStatus.isOnline {
-                        PremiumButton(title: "BOOT ENGINE", icon: "power", color: .growinRed, accessibilityHintText: "Boots up the backend engine") {
+                        PremiumButton(title: "BOOT ENGINE", icon: "power", color: .pnlDown, accessibilityHintText: "Boots up the backend engine") {
                             backendStatus.launchBackend()
                         }
                         .padding(.horizontal)
@@ -105,7 +105,7 @@ struct IntelligentConsoleView: View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
             MetricCard(title: "SERVER UPTIME", value: formatUptime(systemStatus?.uptime), icon: "clock.fill", color: .blue)
             MetricCard(title: "MEMORY ALLOC", value: "\(Int(systemStatus?.memoryMb ?? 0))MB", icon: "memorychip.fill", color: .purple)
-            MetricCard(title: "MCP NODES", value: "\(systemStatus?.mcp?.serversCount ?? 0) ACTIVE", icon: "network", color: (systemStatus?.mcp?.connected ?? false) ? .green : .blue)
+            MetricCard(title: "MCP NODES", value: "\(systemStatus?.mcp?.serversCount ?? 0) ACTIVE", icon: "network", color: (systemStatus?.mcp?.connected ?? false) ? .pnlUp : .blue)
             MetricCard(title: "KERNEL THREAD_COUNT", value: "\(systemStatus?.activeThreads ?? 0)", icon: "terminal.fill", color: .orange)
         }
     }
@@ -127,12 +127,12 @@ struct IntelligentConsoleView: View {
                 Spacer()
                 
                 HStack(spacing: 4) {
-                    Circle().fill(.green).frame(width: 6, height: 6)
-                    Text("LIVE").font(.system(size: 10, weight: .bold, design: .monospaced))
+                    Circle().fill(.pnlUp).frame(width: 6, height: 6)
+                    Text("ON").font(.system(size: 10, weight: .bold, design: .monospaced))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(Color.green.opacity(0.1))
+                .background(Color.pnlUp.opacity(0.1))
                 .cornerRadius(4)
             }
             
@@ -146,7 +146,7 @@ struct IntelligentConsoleView: View {
                         ForEach(logs, id: \.self) { log in
                             Text(log)
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(.green)
+                                .foregroundColor(.pnlUp)
                                 .listRowBackground(Color.clear)
                                 .listRowInsets(EdgeInsets())
                         }
@@ -278,9 +278,9 @@ struct AgentStatusBlock: View {
     
     private var statusColor: Color {
         switch status.status.lowercased() {
-        case "ready", "online": return Color.stitchNeonGreen
+        case "ready", "online": return Color.pnlUp
         case "working", "loading", "thinking": return Color.stitchNeonYellow
-        case "error": return Color.growinRed
+        case "error": return Color.pnlDown
         default: return .secondary
         }
     }
@@ -293,11 +293,11 @@ struct StatusPulseLight: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(isOnline ? Color.green : Color.red)
+                .fill(isOnline ? Color.pnlUp : Color.pnlDown)
                 .frame(width: 12, height: 12)
             
             Circle()
-                .stroke(isOnline ? Color.green : Color.red, lineWidth: 2)
+                .stroke(isOnline ? Color.pnlUp : Color.pnlDown, lineWidth: 2)
                 .frame(width: animate ? 24 : 12, height: animate ? 24 : 12)
                 .opacity(animate ? 0 : 0.5)
         }
@@ -435,7 +435,7 @@ struct NodeView: View {
 
     var statusColor: Color {
         if status.lowercased() == "offline" { return .gray.opacity(0.3) }
-        return isActive ? .green : .blue
+        return isActive ? .pnlUp : .blue
     }
     
     var body: some View {
@@ -464,12 +464,12 @@ struct NodeView: View {
             if let m = prettyModel, !isSmall {
                 Text(m)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.green)
+                    .foregroundColor(.pnlUp)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.1))
+                    .background(Color.pnlUp.opacity(0.1))
                     .cornerRadius(4)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.green.opacity(0.3), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.pnlUp.opacity(0.3), lineWidth: 1))
             }
         }
         .frame(maxWidth: .infinity)
@@ -481,8 +481,8 @@ struct FlowLine: View {
     
     var body: some View {
         Rectangle()
-            .fill(isActive ? Color.green : Color.white.opacity(0.1))
+            .fill(isActive ? Color.pnlUp : Color.white.opacity(0.1))
             .frame(width: 2)
-            .shadow(color: isActive ? .green : .clear, radius: 4)
+            .shadow(color: isActive ? .pnlUp : .clear, radius: 4)
     }
 }

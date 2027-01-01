@@ -33,15 +33,15 @@ struct PaperOperationsSessionCard: View {
         return HStack(spacing: 8) {
             if running {
                 Rectangle()
-                    .fill(Color.brutalChartreuse)
+                    .fill(Color.brutalOffWhite)
                     .frame(width: 8, height: 8)
             }
-            Text(running ? PaperOperationsCopy.chipLive : PaperOperationsCopy.chipStopped)
+            Text(running ? PaperOperationsCopy.chipRunning : PaperOperationsCopy.chipStopped)
                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 12, weight: .bold))
                 .foregroundStyle(Color.brutalOffWhite)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(running ? PaperOperationsCopy.chipLive : PaperOperationsCopy.chipStopped)
+        .accessibilityLabel(running ? PaperOperationsCopy.chipRunning : PaperOperationsCopy.chipStopped)
     }
 
     private var instrumentPicker: some View {
@@ -152,22 +152,22 @@ struct PaperOperationsSessionCard: View {
             if let message = viewModel.startFailedMessage {
                 Text(message)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                    .foregroundStyle(Color.growinRed)
+                    .foregroundStyle(Color.pnlDown)
             }
             if let message = viewModel.stopFailedMessage {
                 Text(message)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                    .foregroundStyle(Color.growinRed)
+                    .foregroundStyle(Color.pnlDown)
             }
             if let message = viewModel.statusFailedMessage {
                 Text(message)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                    .foregroundStyle(Color.growinRed)
+                    .foregroundStyle(Color.pnlDown)
             }
             if let message = viewModel.snapshotFailedMessage {
                 Text(message)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                    .foregroundStyle(Color.growinRed)
+                    .foregroundStyle(Color.pnlDown)
             }
         }
     }

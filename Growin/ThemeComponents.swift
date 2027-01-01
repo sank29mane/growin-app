@@ -88,11 +88,8 @@ struct MeshBackground: View {
 
 struct GlassCard<Content: View>: View {
     let content: Content
-    let cornerRadius: CGFloat
-    @State private var isHovered = false
     
-    init(cornerRadius: CGFloat = 20, @ViewBuilder content: () -> Content) {
-        self.cornerRadius = cornerRadius
+    init(cornerRadius: CGFloat = 0, @ViewBuilder content: () -> Content) {
         self.content = content()
     }
     
@@ -108,31 +105,8 @@ struct GlassCard<Content: View>: View {
         .clipShape(Rectangle())
         .overlay(
             Rectangle()
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            Color.glassBorder,
-                            Color.glassShine,
-                            Color.glassBorder
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.5
-                )
+                .stroke(Color.glassBorder, lineWidth: 0.5)
         )
-        .overlay(
-            Rectangle()
-                .stroke(Color.stitchNeonIndigo.opacity(isHovered ? 0.3 : 0), lineWidth: 1)
-                .blur(radius: isHovered ? 2 : 0)
-        )
-        .shadow(color: Color.growinDarkBg.opacity(0.4), radius: 20, x: 0, y: 15)
-        .scaleEffect(isHovered ? 1.015 : 1.0)
-        .onHover { hovering in
-            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                isHovered = hovering
-            }
-        }
     }
 }
 
@@ -432,12 +406,12 @@ struct ErrorCard: View {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.octagon.fill")
                         .font(.system(size: 24))
-                        .foregroundStyle(Color.growinRed)
+                        .foregroundStyle(Color.pnlDown)
                     
                     VStack(alignment: .leading, spacing: 4) {
                         Text("SIMULATION ERROR")
                             .premiumTypography(.overline)
-                            .foregroundStyle(Color.growinRed)
+                            .foregroundStyle(Color.pnlDown)
                         Text(message)
                             .premiumTypography(.body)
                             .foregroundStyle(Color.textSecondary)
@@ -453,9 +427,9 @@ struct ErrorCard: View {
                     .premiumTypography(.overline)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(Color.growinRed.opacity(0.1))
-                    .clipShape(Capsule())
-                    .foregroundStyle(Color.growinRed)
+                    .background(Color.pnlDown.opacity(0.1))
+                    .clipShape(Rectangle())
+                    .foregroundStyle(Color.pnlDown)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Retry Protocol")
@@ -610,9 +584,9 @@ enum ConfidenceLevel {
     
     var color: Color {
         switch self {
-        case .high: return .stitchNeonGreen
+        case .high: return .pnlUp
         case .medium: return .stitchNeonYellow
-        case .low: return .growinRed
+        case .low: return .pnlDown
         }
     }
     
@@ -642,6 +616,7 @@ struct ConfidenceIndicator: View {
             
             Text(String(format: "%.0f%%", score * 100))
                 .premiumTypography(.caption)
+                .monospacedDigit()
                 .foregroundStyle(Color.textPrimary)
         }
         .padding(.horizontal, 10)
@@ -770,6 +745,7 @@ struct AgentStatusBadge: View {
                     .foregroundStyle(Color.glassBorder)
                 Text(String(format: "%.0f%%", confidence * 100))
                     .premiumTypography(.caption)
+                    .monospacedDigit()
                     .foregroundStyle(Color.textPrimary.opacity(0.8))
             }
         }
@@ -788,8 +764,8 @@ struct AgentStatusBadge: View {
     private var statusColor: Color {
         switch status.lowercased() {
         case "working", "analyzing": return .orange
-        case "ready", "stable": return .stitchNeonGreen
-        case "error", "alert": return .growinRed
+        case "ready", "stable": return .pnlUp
+        case "error", "alert": return .pnlDown
         case "processing": return .stitchNeonCyan
         default: return .gray
         }
@@ -811,6 +787,14 @@ struct FinancialMetricView: View {
         return label
     }
 
+    static func signedChange(_ raw: String, positive: Bool) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("+") || trimmed.hasPrefix("-") || trimmed.hasPrefix("−") {
+            return trimmed.replacingOccurrences(of: "-", with: "−")
+        }
+        return positive ? "+\(trimmed)" : "−\(trimmed)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title.uppercased())
@@ -818,21 +802,22 @@ struct FinancialMetricView: View {
                 .foregroundStyle(Color.textSecondary)
             
             Text(value)
-                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .font(.system(size: 22, weight: .bold, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(Color.textPrimary)
                 .minimumScaleFactor(0.8)
             
             if let change = change, let changePositive = changePositive {
                 HStack(spacing: 4) {
                     Image(systemName: changePositive ? "arrow.up.right" : "arrow.down.right")
-                    Text(change)
+                    Text(Self.signedChange(change, positive: changePositive))
+                        .monospacedDigit()
                 }
                 .premiumTypography(.caption)
-                .foregroundStyle(changePositive ? Color.stitchNeonGreen : Color.growinRed)
+                .foregroundStyle(changePositive ? Color.pnlUp : Color.pnlDown)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background((changePositive ? Color.stitchNeonGreen : Color.growinRed).opacity(0.1))
-                .clipShape(Capsule())
+                .background((changePositive ? Color.pnlUp : Color.pnlDown).opacity(0.1))
             }
         }
         .accessibilityElement(children: .combine)
@@ -864,23 +849,24 @@ struct EditorialTypography: ViewModifier {
         switch style {
         case .display:
             content
-                .font(.custom("Georgia", size: 48).italic())
+                .font(.system(size: 48, weight: .regular, design: .default).italic())
                 .tracking(-1.5)
                 .foregroundStyle(Color.brutalOffWhite)
         case .headline:
             content
-                .font(.custom("Georgia", size: 24))
+                .font(.system(size: 24, weight: .regular, design: .default))
                 .tracking(-0.5)
                 .foregroundStyle(Color.brutalOffWhite)
         case .technicalLabel:
             content
-                .font(.custom("Monaco", size: 10))
+                .font(.system(size: 10, weight: .regular, design: .monospaced))
                 .tracking(2.0)
                 .textCase(.uppercase)
                 .foregroundStyle(Color.textSecondary)
         case .technicalData:
             content
-                .font(.custom("Monaco", size: 14))
+                .font(.system(size: 14, weight: .regular, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(Color.brutalOffWhite)
         }
     }
@@ -904,6 +890,16 @@ struct TechnicalLedgerRow: View {
     let value: String
     let trend: String?
     let isPositive: Bool?
+
+    static func signedTrend(_ raw: String, isPositive: Bool?) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("+") || trimmed.hasPrefix("-") || trimmed.hasPrefix("−") {
+            return trimmed.replacingOccurrences(of: "-", with: "−")
+        }
+        if isPositive == true { return "+\(trimmed)" }
+        if isPositive == false { return "−\(trimmed)" }
+        return trimmed
+    }
     
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
@@ -915,11 +911,13 @@ struct TechnicalLedgerRow: View {
             VStack(alignment: .trailing, spacing: 4) {
                 Text(value)
                     .editorialTypography(.technicalData)
+                    .monospacedDigit()
                 
                 if let trend = trend {
-                    Text(trend)
-                        .font(.custom("Monaco", size: 10))
-                        .foregroundStyle(isPositive == true ? Color.brutalChartreuse : Color.growinRed)
+                    Text(Self.signedTrend(trend, isPositive: isPositive))
+                        .font(.system(size: 10, weight: .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(isPositive == true ? Color.pnlUp : Color.pnlDown)
                 }
             }
         }

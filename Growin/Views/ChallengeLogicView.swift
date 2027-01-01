@@ -44,7 +44,7 @@ struct ChallengeLogicView: View {
                                 .padding(.top, 25)
                         }
                     
-                    Text("Challenging the logic will trigger an **R-Stitch Revision**, re-evaluating the strategy trajectory using LLM-augmented reasoning.")
+                    Text("Challenging the logic will trigger an R-Stitch Revision, re-evaluating the strategy trajectory using LLM-augmented reasoning.")
                         .premiumTypography(.caption)
                         .foregroundStyle(Color.textSecondary)
                 }

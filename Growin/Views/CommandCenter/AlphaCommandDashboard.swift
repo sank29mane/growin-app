@@ -91,7 +91,7 @@ struct AlphaStreamTracker: View, Equatable {
             context.fill(
                 fillPath,
                 with: .linearGradient(
-                    Gradient(colors: [SovereignTheme.Colors.brutalChartreuse.opacity(0.15), .clear]),
+                    Gradient(colors: [SovereignTheme.Colors.brutalOffWhite.opacity(0.15), .clear]),
                     startPoint: .zero,
                     endPoint: CGPoint(x: 0, y: size.height)
                 )
@@ -100,7 +100,7 @@ struct AlphaStreamTracker: View, Equatable {
             // Draw line
             context.stroke(
                 path,
-                with: .color(SovereignTheme.Colors.brutalChartreuse),
+                with: .color(SovereignTheme.Colors.brutalOffWhite),
                 lineWidth: 1.5
             )
         }

@@ -18,19 +18,28 @@ public enum SovereignTheme {
     // MARK: - Typography (Technical & Wealth)
     
     public enum Fonts {
-        /// Noto Serif: Used for Wealth & Authority (headers, display text).
+        /// Prose uses SF Pro. Call sites keep the old helper names so the
+        /// token pass does not rewrite every label.
         public static func notoSerif(size: CGFloat, weight: Font.Weight = .regular) -> Font {
-            return .custom("NotoSerif-Regular", size: size) // Adjusting for specific weight if available in assets
+            return .system(size: size, weight: weight, design: .default)
         }
         
-        /// Space Grotesk: Used for Technical Data (numeric values, metrics).
+        /// Figures use SF Mono. Pair with `.monospacedDigit()` at the view.
         public static func spaceGrotesk(size: CGFloat, weight: Font.Weight = .regular) -> Font {
-            return .custom("SpaceGrotesk-Regular", size: size)
+            return .system(size: size, weight: weight, design: .monospaced)
         }
         
-        /// Monaco: Used for archival agent trace (technical ledger).
+        /// Archival figures: SF Mono.
         public static func monacoTechnical(size: CGFloat) -> Font {
-            return .custom("Monaco", size: size)
+            return .system(size: size, weight: .regular, design: .monospaced)
+        }
+
+        public static func prose(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+            .system(size: size, weight: weight, design: .default)
+        }
+
+        public static func figures(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+            .system(size: size, weight: weight, design: .monospaced)
         }
     }
 }
@@ -57,8 +66,8 @@ extension View {
             .foregroundStyle(Color.brutalOffWhite)
     }
     
-    /// Applies the "Acid" accent color (Brutal Chartreuse)
+    /// Halt chartreuse is reserved for `Engage Mac halt`. Other accents stay off-white.
     func acidAccent() -> some View {
-        self.foregroundStyle(Color.brutalChartreuse)
+        self.foregroundStyle(Color.brutalOffWhite)
     }
 }

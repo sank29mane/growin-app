@@ -75,8 +75,8 @@ struct DashboardView: View {
                                 let pnlPercent = summary.totalPnlPercent ?? 0.0
                                 FinancialMetricView(
                                     title: "NET PROFIT",
-                                    value: "£\(pnl.formatted(.number.precision(.fractionLength(2))))",
-                                    change: "\(pnl >= 0 ? "+" : "")\(pnlPercent.formatted(.number.precision(.fractionLength(2))))%",
+                                    value: "\(pnl >= 0 ? "+" : "−")£\(pnl.formatted(.number.precision(.fractionLength(2))))",
+                                    change: "\(pnl >= 0 ? "+" : "−")\(pnlPercent.formatted(.number.precision(.fractionLength(2))))%",
                                     changePositive: pnl >= 0
                                 )
                                 
@@ -145,16 +145,16 @@ struct DashboardView: View {
                                     
                                     Spacer()
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("£\(pnl.formatted(.number.precision(.fractionLength(2))))")
+                                        Text("\(pnl >= 0 ? "+" : "−")£\(pnl.formatted(.number.precision(.fractionLength(2))))")
                                             .premiumTypography(.heading)
-                                            .foregroundStyle(pnl >= 0 ? Color.stitchNeonGreen : .growinRed)
+                                            .foregroundStyle(pnl >= 0 ? Color.pnlUp : .pnlDown)
                                         
                                         HStack(spacing: 4) {
                                             Image(systemName: pnl >= 0 ? "arrow.up.right" : "arrow.down.right")
-                                            Text("\(pnl >= 0 ? "+" : "")\(pnlPercent.formatted(.number.precision(.fractionLength(2))))%")
+                                            Text("\(pnl >= 0 ? "+" : "−")\(pnlPercent.formatted(.number.precision(.fractionLength(2))))%")
                                         }
                                         .premiumTypography(.title)
-                                        .foregroundStyle(pnl >= 0 ? Color.stitchNeonGreen : .growinRed)
+                                        .foregroundStyle(pnl >= 0 ? Color.pnlUp : .pnlDown)
                                     }
                                     Spacer()
                                 } else {
@@ -260,7 +260,7 @@ struct AccountSectionView: View {
                             let pnl = data.summary.totalPnl ?? Decimal(0)
                             FinancialMetricView(
                                 title: "DELTA",
-                                value: "\(pnl >= 0 ? "+" : "")£\(pnl.formatted(.number.precision(.fractionLength(0))))",
+                                value: "\(pnl >= 0 ? "+" : "−")£\(pnl.formatted(.number.precision(.fractionLength(0))))",
                                 change: nil, changePositive: nil
                             )
                         }

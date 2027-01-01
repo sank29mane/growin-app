@@ -247,7 +247,7 @@ enum PaperOperationsCopy {
     static let quantityLabel = "Quantity"
     static let heading = "PAPER OPERATIONS"
     static let chipStopped = "STOPPED"
-    static let chipLive = "LIVE"
+    static let chipRunning = "RUNNING"
 
     static func snapshotFailed(symbol: String) -> String {
         "Snapshot could not be loaded for \(symbol). Select a subscribed instrument, then Load Snapshot Evidence."
@@ -262,8 +262,8 @@ enum PaperOperationsCopy {
     static let cardSimulator = "Simulator"
     static let cardSwarm = "Swarm/Risk"
     static let cardSnapshot = "Snapshot Freshness"
-    static let subtitle = "LOCAL INDIA/NSE REPLAY // PAPER ONLY"
-    static let modeStrip = "PAPER ONLY · LOCAL REPLAY · NO BROKER"
+    static let subtitle = "LOCAL INDIA/NSE · NO BROKER"
+    static let modeStrip = "NO BROKER"
     static let preparePaperIntent = "Prepare Paper Intent"
     static let acknowledgeLocalFill = "Acknowledge Local Fill"
     static let reconcilePaperOutcome = "Reconcile Paper Outcome"

@@ -38,7 +38,7 @@ struct PaperOperationsLifecycleStrip: View {
                 if let message = viewModel.acknowledgeFailedMessage {
                     Text(message)
                         .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                        .foregroundStyle(Color.growinRed)
+                        .foregroundStyle(Color.pnlDown)
                         .lineSpacing(8)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -46,7 +46,7 @@ struct PaperOperationsLifecycleStrip: View {
                 if let message = viewModel.reconcileFailedMessage {
                     Text(message)
                         .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                        .foregroundStyle(Color.growinRed)
+                        .foregroundStyle(Color.pnlDown)
                         .lineSpacing(8)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -76,7 +76,7 @@ struct PaperOperationsLifecycleStrip: View {
         return HStack(alignment: .center, spacing: 4) {
             if isCompleted {
                 Rectangle()
-                    .fill(Color.brutalChartreuse)
+                    .fill(Color.brutalOffWhite)
                     .frame(width: 4, height: 4)
             }
             Text(step.rawValue)
@@ -110,7 +110,7 @@ struct PaperOperationsLifecycleStrip: View {
 
     private func stepColor(isCurrent: Bool, isCompleted: Bool, isBlocked: Bool) -> Color {
         if isBlocked {
-            return Color.growinRed
+            return Color.pnlDown
         }
         if isCurrent || isCompleted {
             return Color.brutalOffWhite

@@ -180,7 +180,7 @@ struct ChatView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Color.red)
+                    .background(Color.pnlDown)
                     .cornerRadius(8)
                     .accessibilityLabel("Retry sending message")
                     .accessibilityHint("Attempts to send the failed message again")
@@ -191,7 +191,7 @@ struct ChatView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity)
-                .background(Color.red.opacity(0.2))
+                .background(Color.pnlDown.opacity(0.2))
             }
             
             VStack(spacing: 10) {
@@ -250,7 +250,7 @@ struct ChatView: View {
                     .accessibilityHint("Selects an image to analyze with the VLM model")
                     .accessibilityAddTraits(.isButton)
 
-                    TextField(isPaperMode ? "PAPER ONLY: Ask about your portfolio..." : "Ask about your portfolio...", text: $viewModel.inputText, axis: .vertical)
+                    TextField(isPaperMode ? "PAPER: Ask about your portfolio..." : "Ask about your portfolio...", text: $viewModel.inputText, axis: .vertical)
                         .textFieldStyle(.plain)
                         .padding(12)
                         .background(isPaperMode ? Color.orange.opacity(0.1) : Color.white.opacity(0.05))
@@ -473,7 +473,7 @@ struct ToolExecutionBlock: View {
     
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("RESEARCH STEPS")
+            Text("TOOL STEPS")
                 .font(.system(size: 9, weight: .black))
                 .foregroundStyle(.secondary)
             
@@ -491,7 +491,7 @@ struct ToolExecutionBlock: View {
                     
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(.pnlUp)
                 }
                 .padding(8)
                 .background(Color.white.opacity(0.05))
@@ -525,7 +525,7 @@ struct PaperTradingBanner: View {
             
             Spacer()
             
-            Text("PAPER ONLY")
+            Text("PAPER")
                 .font(.system(size: 10, weight: .bold))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)

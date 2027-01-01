@@ -30,8 +30,8 @@ struct AccountOverviewBanner: View {
                 .frame(width: 1, height: 60)
             
             HStack(spacing: 32) {
-                MetricColumn(title: "DAY P/L", value: self.formatPL(dayPL), color: dayPL >= 0 ? Color.brutalChartreuse : Color.red)
-                MetricColumn(title: "24H CHANGE", value: self.formatPercentage(dayPLPercentage), color: dayPLPercentage >= 0 ? Color.brutalChartreuse : Color.red)
+                MetricColumn(title: "DAY P/L", value: self.formatPL(dayPL), color: dayPL >= 0 ? Color.brutalOffWhite : Color.pnlDown)
+                MetricColumn(title: "24H CHANGE", value: self.formatPercentage(dayPLPercentage), color: dayPLPercentage >= 0 ? Color.brutalOffWhite : Color.pnlDown)
                 MetricColumn(title: "BUYING POWER", value: self.formatCurrency(buyingPower), color: Color.brutalOffWhite)
                 MetricColumn(title: "LEVERAGE", value: String(format: "%.2fx", leverage), color: Color.brutalOffWhite.opacity(0.6))
             }
@@ -41,7 +41,7 @@ struct AccountOverviewBanner: View {
             // Status Icon: Terminal Execution
             Image(systemName: "terminal")
                 .font(.system(size: 14))
-                .foregroundStyle(Color.brutalChartreuse)
+                .foregroundStyle(Color.brutalOffWhite)
                 .padding(12)
                 .background(Color.white.opacity(0.05))
                 .border(SovereignTheme.Colors.technicalBorder, width: 1)

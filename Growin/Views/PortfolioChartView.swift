@@ -36,7 +36,7 @@ struct PortfolioChartView: View {
                         x: .value("Date", item.date),
                         y: .value("Forecast", item.close)
                     )
-                    .foregroundStyle(Color.green)
+                    .foregroundStyle(Color.pnlUp)
                     .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 5]))
                 }
             }

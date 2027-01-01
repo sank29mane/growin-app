@@ -71,7 +71,7 @@ struct MasterLedgerView: View {
                             HStack(alignment: .top, spacing: 40) {
                                 Text("SYSTEM: AGENT JULES-01")
                                     .font(SovereignTheme.Fonts.monacoTechnical(size: 11))
-                                    .foregroundStyle(Color.brutalChartreuse)
+                                    .foregroundStyle(Color.brutalOffWhite)
                                 
                                 Text("LATENCY: 4.2ms")
                                     .font(SovereignTheme.Fonts.monacoTechnical(size: 11))
@@ -122,9 +122,9 @@ private struct DesktopLedgerRow: View {
                 .frame(width: 120, alignment: .trailing)
             
             // 24H Change
-            Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "", asset.change))
+            Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "−", abs(asset.change)))
                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 14))
-                .foregroundStyle(asset.change >= 0 ? Color.brutalChartreuse : Color.red)
+                .foregroundStyle(asset.change >= 0 ? Color.brutalOffWhite : Color.pnlDown)
                 .frame(width: 100, alignment: .trailing)
             
             // Holdings
@@ -151,15 +151,15 @@ private struct DesktopLedgerRow: View {
             Spacer()
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(asset.ticker), \(asset.name), Sector: \(asset.sector). Price: $\(String(format: "%.2f", asset.price)), Change: \(asset.change >= 0 ? "+" : "")\(String(format: "%.2f", asset.change)) percent. Holdings: \(String(format: "%.2f", asset.holdings)) shares, Value: $\(String(format: "%.2f", asset.value)). Signal: \(asset.signal).")
+        .accessibilityLabel("\(asset.ticker), \(asset.name), Sector: \(asset.sector). Price: $\(String(format: "%.2f", asset.price)), Change: \(asset.change >= 0 ? "+" : "−")\(String(format: "%.2f", abs(asset.change))) percent. Holdings: \(String(format: "%.2f", asset.holdings)) shares, Value: $\(String(format: "%.2f", asset.value)). Signal: \(asset.signal).")
         .padding(.horizontal, 32)
         .padding(.vertical, 14)
     }
     
     private func signalColor(_ signal: String) -> Color {
         switch signal {
-        case "BULLISH": return Color.brutalChartreuse
-        case "ACCUMULATE": return Color.green
+        case "BULLISH": return Color.brutalOffWhite
+        case "ACCUMULATE": return Color.pnlUp
         case "HEDGE": return Color.orange
         case "NEUTRAL": return Color.gray
         default: return Color.brutalOffWhite
