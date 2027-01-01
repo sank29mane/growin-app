@@ -622,6 +622,93 @@ async def test_bind_india_instruments_rejects_wrong_type_none_and_conflicting_re
 
 
 @pytest.mark.asyncio
+async def test_bind_india_instruments_rejects_subclass_overriding_resolve(world, tmp_path):
+    """Exact concrete type required: a subclass overriding resolve() is rejected everywhere."""
+
+    from execution.india_guard import IndiaInstrumentBinding
+
+    class EvilInstrumentMap(IndiaInstrumentMap):
+        def resolve(self, ticker: str):
+            return IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+
+    evil = EvilInstrumentMap({})
+    assert _relay_stock_code_matches("OTHERCODE", {"ticker": ros.TICKER}, evil) is False
+
+    bad_path = tmp_path / "bad_subclass_init.sqlite3"
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        ExecutionLedger(bad_path, workspace="india", india_instruments=evil)
+    assert not bad_path.exists()
+
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        world.ledger.bind_india_instruments(evil)
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=_canbk_map("CANBAN")
+    ) as ledger:
+        with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+            ledger.bind_india_instruments(evil)
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, _intent_edit("stock_code", "OTHERCODE"),
+                challenge_id="e" * 32, expected_code="OTHERCODE",
+            )
+        assert ledger.get_order(pid).state == "PENDING"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_bind_india_instruments_snapshots_state_immutably(world):
+    """Mutating the caller's IndiaInstrumentMap after bind does not alter claim verification."""
+
+    from execution.india_guard import IndiaInstrumentBinding
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+
+    real_map = _canbk_map("CANBAN")
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=real_map
+    ) as ledger:
+        # Mutate caller's internal _bindings dict, _symbol_is_code flag, and resolve attribute.
+        real_map._bindings[ros.TICKER] = IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+        real_map._symbol_is_code = True
+        real_map.resolve = lambda _ticker: IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+
+        with pytest.raises(ValueError, match="already bound"):
+            ledger.bind_india_instruments(real_map)
+        # Mutated code is still refused.
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, _intent_edit("stock_code", "OTHERCODE"),
+                challenge_id="f" * 32, expected_code="OTHERCODE",
+            )
+        # Raw NSE symbol is still refused even though _symbol_is_code was flipped to True.
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, lambda p: None,
+                challenge_id="1" * 32,
+            )
+        assert ledger.get_order(pid).state == "PENDING"
+        # Original pinned Breeze code still passes.
+        result = _store_and_claim_on(
+            ledger, world, pid, genuine, _intent_edit("stock_code", "CANBAN"),
+            challenge_id="2" * 32, expected_code="CANBAN",
+        )
+        assert result.claimed and ledger.get_order(pid).state != "PENDING"
+        # Equal snapshot from a distinct instance is still idempotent.
+        ledger.bind_india_instruments(_canbk_map("CANBAN"))
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
 async def test_the_claim_refuses_a_boolean_quantity_even_when_the_record_agrees(world):
     # Mutant M10: Decimal(True) == Decimal(1), so only the explicit bool check refuses this.
     proposal, admission = world.prepare(quantity="1")

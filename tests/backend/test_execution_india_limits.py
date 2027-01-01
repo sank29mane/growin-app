@@ -213,7 +213,10 @@ def test_start_execution_keeps_the_symbol_is_code_map_when_no_registry_is_inject
         assert guard is not None
         binding = guard._instruments.resolve("NSE:CASH:CANBK")
         assert binding is not None and binding.stock_code == "CANBK" and binding.isin is None
-        assert app._execution_ledger._india_instruments is guard._instruments
+        snapshot = app._execution_ledger._india_instruments_snapshot
+        assert snapshot is not None
+        assert snapshot.symbol_is_code is True
+        assert snapshot.resolve_stock_code("NSE:CASH:CANBK") == "CANBK"
     finally:
         app.close_execution()
 
@@ -233,7 +236,10 @@ def test_start_execution_uses_an_injected_real_map_for_a_canbk_style_name(tmp_pa
         assert guard is not None
         binding = guard._instruments.resolve("NSE:CASH:CANBK")
         assert binding is not None and binding.stock_code == "CANBAN" and binding.isin == "INE476A01022"
-        assert app._execution_ledger._india_instruments is mapped
+        snapshot = app._execution_ledger._india_instruments_snapshot
+        assert snapshot is not None
+        assert snapshot.symbol_is_code is False
+        assert snapshot.bindings == {"NSE:CASH:CANBK": ("CANBAN", "INE476A01022")}
     finally:
         app.close_execution()
 
