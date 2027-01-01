@@ -50,7 +50,8 @@ final class FrontWindowChrome {
     var mode: ModeBand.Kind = .unknown
     var publishesIndiaHaltHeadroom = false
     /// Remaining room against the existing −8% halt latch. Display only.
-    var haltHeadroomPercent: Double = 8.0
+    /// Nil until a real backend or latch source populates it. Never invent 8.0%.
+    var haltHeadroomPercent: Double? = nil
     var isTier3Halt = false
 
     var isBound: Bool { workspace != nil }
@@ -62,6 +63,7 @@ final class FrontWindowChrome {
     var menuBarLabel: String {
         MenuBarChrome.label(
             workspace: workspace,
+            mode: mode,
             publishesIndiaHaltHeadroom: publishesIndiaHaltHeadroom,
             haltHeadroomPercent: haltHeadroomPercent
         )
@@ -87,20 +89,26 @@ final class FrontWindowChrome {
 enum MenuBarChrome {
     static func label(
         workspace: WindowWorkspace?,
+        mode: ModeBand.Kind,
         publishesIndiaHaltHeadroom: Bool,
-        haltHeadroomPercent: Double
+        haltHeadroomPercent: Double?
     ) -> String {
-        guard workspace != nil else {
+        guard workspace != nil, mode != .unknown else {
+            return ModeBand.Kind.unknown.display
+        }
+        guard let haltHeadroomPercent else {
             return ModeBand.Kind.unknown.display
         }
         guard publishesIndiaHaltHeadroom else {
-            return "—"
+            return ModeBand.Kind.unknown.display
         }
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_IN")
         formatter.minimumFractionDigits = 1
         formatter.maximumFractionDigits = 1
-        let digits = formatter.string(from: NSNumber(value: haltHeadroomPercent)) ?? "8.0"
+        guard let digits = formatter.string(from: NSNumber(value: haltHeadroomPercent)) else {
+            return ModeBand.Kind.unknown.display
+        }
         return "\(digits)%"
     }
 }

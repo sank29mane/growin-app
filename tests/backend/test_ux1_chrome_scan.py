@@ -224,6 +224,20 @@ def scan_breach_scope(app_root: Path) -> list[str]:
     return hits
 
 
+def scan_headroom_fallback(app_root: Path) -> list[str]:
+    """ModeBand must not invent a healthy 8.0% halt headroom reading."""
+    path = app_root / "Core" / "ModeBand.swift"
+    if not path.exists():
+        return []
+    hits: list[str] = []
+    text = _read(path)
+    if '"8.0"' in text:
+        hits.append("Core/ModeBand.swift hardcodes \"8.0\" as a headroom fallback")
+    if re.search(r"haltHeadroomPercent:\s*Double\s*=\s*8\.0", text):
+        hits.append("Core/ModeBand.swift defaults haltHeadroomPercent to 8.0")
+    return hits
+
+
 def scan_posix_untouched(app_root: Path) -> list[str]:
     """Wire parsers may keep en_US_POSIX. The locale scan must ignore them."""
     hits: list[str] = []
@@ -255,6 +269,7 @@ def scan_all(app_root: Path) -> dict[str, list[str]]:
         "mode_words": scan_mode_words(app_root),
         "breach": scan_breach_scope(app_root),
         "posix": scan_posix_untouched(app_root),
+        "headroom": scan_headroom_fallback(app_root),
     }
 
 
@@ -480,6 +495,24 @@ def test_mode_words_allowed_inside_modeband(tmp_path: Path):
     )
     hits = scan_mode_words(app)
     assert not any("ModeBand.swift" in h for h in hits)
+
+
+def test_headroom_fallback_catches_plant(tmp_path: Path):
+    app = _plant_tree(tmp_path)
+    (app / "Core" / "ModeBand.swift").write_text(
+        'Button("Engage Mac halt") {}\n'
+        ".background(Color.brutalChartreuse)\n"
+        ".background(Color.breach)\n"
+        "var haltHeadroomPercent: Double = 8.0\n"
+        'let digits = formatter.string(from: NSNumber(value: haltHeadroomPercent)) ?? "8.0"\n',
+        encoding="utf-8",
+    )
+    hits = scan_headroom_fallback(app)
+    assert hits, "hardcoded 8.0 headroom plant was not caught"
+    real = (APP / "Core" / "ModeBand.swift").read_text(encoding="utf-8")
+    assert '"8.0"' not in real
+    assert "var haltHeadroomPercent: Double? = nil" in real
+    assert scan_headroom_fallback(APP) == []
 
 
 def test_clean_plant_tree_passes(tmp_path: Path):
