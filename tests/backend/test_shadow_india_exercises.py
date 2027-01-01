@@ -34,7 +34,7 @@ import shadow_india
 import shadow_india.runner as runner_module
 import test_shadow_india_runner as rt
 import relay_orders_support as ros
-from repo_scan_support import iter_repo_files
+from repo_scan_support import iter_repo_entries, iter_repo_files
 from shadow_india import policy
 from shadow_india.reconcile import log_review
 from shadow_india.evidence import RUN_CLASSES, EvidenceCorrupt, EvidenceStore
@@ -908,7 +908,7 @@ def test_the_support_module_lives_under_tests_only():
     assert here.is_relative_to(ROOT / "tests" / "backend") and here.name == f"{SUPPORT_MODULE}.py"
     copies = [
         path for base in (ROOT / "backend", ROOT / "gateway", ROOT / "tests")
-        for path in iter_repo_files(base, suffix=None, name_prefix=SUPPORT_MODULE, skip_dirs={".venv", "__pycache__"})
+        for path in iter_repo_entries(base, suffix=None, name_prefix=SUPPORT_MODULE, skip_dirs={".venv", "__pycache__"})
     ]
     assert copies == [here]
 
