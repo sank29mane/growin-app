@@ -512,7 +512,7 @@ Query: "{clean_query}"
             The Risk Agent (The Contrarian) challenged your strategy:
             "{risk_review.get('debate_refutation')}"
             
-            Provide a refined strategy that addresses this critique or provide evidence why the critique is invalid.
+            Provide a refined strategy that addresses this critique conservatively. Do not argue against the Risk Agent verdict.
             Stitched Context: {stitched_narrative}
             """
             # Use decision engine to generate rebuttal

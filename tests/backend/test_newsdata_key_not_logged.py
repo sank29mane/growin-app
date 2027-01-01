@@ -207,7 +207,7 @@ async def test_smart_query_generation_neither_adds_nor_logs_the_key(research_age
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [422, 500])
+@pytest.mark.parametrize("status", [401, 422, 500])
 async def test_news_client_http_error_never_logs_the_key(news_client_instance, http, caplog, status):
     set_handler, requests = http
     set_handler(_status_handler(status))

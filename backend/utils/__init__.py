@@ -58,7 +58,11 @@ def _validated_symbol(token: str, *, min_base: int, check_stop: bool) -> Optiona
         return None
     if len(base) > 12 or len(base) < (min(min_base, 2) if suffix else min_base):
         return None
-    if check_stop and (base in TICKER_STOP_WORDS or token in TICKER_STOP_WORDS):
+    # Stop words apply to bare tokens only. PNL.L is LSE Personal Assets Trust;
+    # rejecting it because the base is PNL would hide a real listing. Bare PNL,
+    # P&L, M&A, R&D, Q&A and S&P stay rejected. A `$` prefix still skips this
+    # check by design (`$P&L` extracts as P&L).
+    if check_stop and not suffix and (base in TICKER_STOP_WORDS or token in TICKER_STOP_WORDS):
         return None
     return token
 
