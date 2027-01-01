@@ -1017,17 +1017,15 @@ def test_session_end_sends_nothing_before_1530_or_without_an_open_exit_or_on_wee
     assert port.alerts == []
 
 
-def test_session_end_skips_a_listed_holiday_and_a_special_session_day(tmp_path):
+def test_session_end_skips_a_listed_holiday_and_alerts_on_a_special_session_day(tmp_path):
     # Real packaged table: Tue 2026-11-10 is a holiday, Sun 2026-11-08 is the Muhurat session.
-    # Orders stay closed on special sessions, so 15:30/16:00 IST sends nothing that day.
-    # The open stop still alerts on the next regular trading day.
     port = Port()
     assert risk.session_end_check(_stopped_state(), Clock("2026-11-10T16:00:00+05:30"), port).sent == ()
     assert risk.session_end_check(_stopped_state(), Clock("2026-11-15T16:00:00+05:30"), port).sent == ()  # plain Sunday
-    assert risk.session_end_check(_stopped_state(), Clock("2026-11-08T16:00:00+05:30"), port).sent == ()
     assert port.alerts == []
-    result = risk.session_end_check(_stopped_state(), Clock("2026-11-11T16:00:00+05:30"), Port())
-    assert len(result.sent) == 1 and result.sent[0].session_date.isoformat() == "2026-11-11"
+    result = risk.session_end_check(_stopped_state(), Clock("2026-11-08T16:00:00+05:30"), port)
+    assert len(result.sent) == 1 and port.alerts[0].session_date.isoformat() == "2026-11-08"
+    assert len(risk.session_end_check(_stopped_state(), Clock("2026-11-11T16:00:00+05:30"), Port()).sent) == 1
 
 
 def test_session_end_with_an_unreadable_table_falls_back_to_weekdays_and_never_alerts_less(monkeypatch):

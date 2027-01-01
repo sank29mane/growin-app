@@ -602,15 +602,14 @@ def session_end_check(
     holidays: Iterable[date] | None = None,
     special_sessions: Iterable[date] | None = None,
 ) -> SessionEndResult:
-    """At or after 15:30:00 IST on a regular session day, alert once per (session, ISIN)
-    for every stop exit still open.
+    """At or after 15:30:00 IST on a session day, alert once per (session, ISIN) for
+    every stop exit still open.
 
-    A regular session day is a weekday that is not a listed NSE holiday and not a
-    listed special session. Orders stay closed on special sessions because the table
-    carries dates, not Muhurat hours, so a 15:30 alert would fire before that evening
-    session. The open stop is not cleared: the next regular session day still alerts
-    at 15:30. A holiday table that cannot be read falls back to weekdays only
-    (specials empty): this path only ever alerts more, never less.
+    A session day is a weekday that is not a listed NSE holiday, or a listed special
+    session (a Sunday Muhurat day is not skipped). The table lists dates, not hours, so
+    a special session alerts from 15:30 like any other; an early alert is the safe
+    side. A holiday table that cannot be read falls back to weekdays only: this path
+    only ever alerts more, never less.
 
     Mutates state.alerts_sent for each alert that went out; the caller persists
     it. A port that raises records `alert_failed` in the audit and is retried on
@@ -628,12 +627,7 @@ def session_end_check(
         listed_holidays, listed_special = frozenset(holidays), frozenset(special_sessions)
     except LimitsError:
         listed_holidays, listed_special = frozenset(), frozenset()  # weekdays only
-    day = now.date()
-    # Special sessions are closed to orders all day. Skip the 15:30 check rather
-    # than alert before an evening session whose hours the table does not list.
-    if day in listed_special:
-        return SessionEndResult()
-    if not is_session_day(day, listed_holidays, listed_special):
+    if not is_session_day(now.date(), listed_holidays, listed_special):
         return SessionEndResult()
     net = net_quantities(state)
     sent: list[StopExitAlert] = []

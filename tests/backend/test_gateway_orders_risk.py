@@ -67,10 +67,25 @@ def _stopped_state() -> risk.OrderState:
 
 
 def test_session_end_alerts_on_a_regular_trading_day_at_1530():
-    """A regular weekday at 15:30 IST still alerts. The special-session skip must not hide this."""
+    """A regular weekday alerts at 15:30 IST and sends nothing at 15:29:59 IST."""
+    early = Port()
+    state = _stopped_state()
+    assert (
+        risk.session_end_check(
+            state,
+            Clock("2026-10-12T15:29:59+05:30"),
+            early,
+            holidays=TABLE_2026,
+            special_sessions=frozenset({MUHURAT}),
+        ).sent
+        == ()
+    )
+    assert early.alerts == []
+    assert state.alerts_sent == []
+
     port = Port()
     result = risk.session_end_check(
-        _stopped_state(),
+        state,
         Clock("2026-10-12T15:30:00+05:30"),
         port,
         holidays=TABLE_2026,
@@ -82,53 +97,69 @@ def test_session_end_alerts_on_a_regular_trading_day_at_1530():
         date(2026, 10, 12),
         20,
     )
-    early = Port()
-    assert (
-        risk.session_end_check(
-            _stopped_state(),
-            Clock("2026-10-12T15:29:59+05:30"),
-            early,
-            holidays=TABLE_2026,
-            special_sessions=frozenset({MUHURAT}),
-        ).sent
-        == ()
-    )
-    assert early.alerts == []
+    assert state.alerts_sent == [f"2026-10-12:{ISIN}"]
+    assert list(state.stops) == [ISIN]
 
 
-def test_session_end_does_not_alert_on_a_special_session_at_1530():
-    """Muhurat 2026-11-08 is closed to orders; 15:30 is before the evening session.
+def test_session_end_alerts_safe_side_on_sunday_muhurat_and_next_regular_session():
+    """Without session-end hours in the calendar, Sunday Muhurat alerts at 15:30 IST.
 
-    The stop stays open, so the next regular session (Monday 2026-11-09) still alerts
-    at 15:30. A listed holiday still sends nothing.
+    Carry one OrderState across calls so deduplication and cross-day alerting are
+    exercised on the real mutated state. A listed holiday still sends nothing.
     """
-    port = Port()
+    state = _stopped_state()
     special = frozenset({MUHURAT})
-    assert (
-        risk.session_end_check(
-            _stopped_state(),
-            Clock("2026-11-08T15:30:00+05:30"),
-            port,
-            holidays=TABLE_2026,
-            special_sessions=special,
-        ).sent
-        == ()
+
+    port = Port()
+    first = risk.session_end_check(
+        state,
+        Clock("2026-11-08T15:30:00+05:30"),
+        port,
+        holidays=TABLE_2026,
+        special_sessions=special,
     )
-    assert (
-        risk.session_end_check(
-            _stopped_state(),
-            Clock("2026-11-08T16:00:00+05:30"),
-            port,
-            holidays=TABLE_2026,
-            special_sessions=special,
-        ).sent
-        == ()
+    assert len(first.sent) == 1
+    assert (port.alerts[0].isin, port.alerts[0].session_date, port.alerts[0].quantity) == (
+        ISIN,
+        MUHURAT,
+        20,
     )
-    assert port.alerts == []
+    assert state.alerts_sent == [f"2026-11-08:{ISIN}"]
+    assert list(state.stops) == [ISIN]
+
+    duplicate = risk.session_end_check(
+        state,
+        Clock("2026-11-08T16:00:00+05:30"),
+        port,
+        holidays=TABLE_2026,
+        special_sessions=special,
+    )
+    assert duplicate.sent == ()
+    assert len(port.alerts) == 1
+    assert state.alerts_sent == [f"2026-11-08:{ISIN}"]
+    assert list(state.stops) == [ISIN]
+
+    monday = Port()
+    second = risk.session_end_check(
+        state,
+        Clock("2026-11-09T15:30:00+05:30"),
+        monday,
+        holidays=TABLE_2026,
+        special_sessions=special,
+    )
+    assert len(second.sent) == 1
+    assert (monday.alerts[0].isin, monday.alerts[0].session_date, monday.alerts[0].quantity) == (
+        ISIN,
+        date(2026, 11, 9),
+        20,
+    )
+    assert state.alerts_sent == [f"2026-11-08:{ISIN}", f"2026-11-09:{ISIN}"]
+    assert list(state.stops) == [ISIN]
+
     holiday = Port()
     assert (
         risk.session_end_check(
-            _stopped_state(),
+            state,
             Clock("2026-11-10T16:00:00+05:30"),
             holiday,
             holidays=TABLE_2026,
@@ -136,43 +167,64 @@ def test_session_end_does_not_alert_on_a_special_session_at_1530():
         ).sent
         == ()
     )
-    monday = Port()
-    result = risk.session_end_check(
-        _stopped_state(),
-        Clock("2026-11-09T15:30:00+05:30"),
-        monday,
-        holidays=TABLE_2026,
+    assert holiday.alerts == []
+    assert state.alerts_sent == [f"2026-11-08:{ISIN}", f"2026-11-09:{ISIN}"]
+    assert list(state.stops) == [ISIN]
+
+
+def test_session_end_alerts_safe_side_on_weekday_special_session():
+    """A weekday special session (e.g. Friday 2027-10-29) alerts at 15:30 IST.
+
+    Date-only calendars cannot tell whether the session ended earlier or also had
+    regular hours, so skipping the date would silence alerts until Monday.
+    """
+    friday = date(2027, 10, 29)
+    monday = date(2027, 11, 1)
+    state = _stopped_state()
+    special = frozenset({friday})
+
+    port = Port()
+    first = risk.session_end_check(
+        state,
+        Clock("2027-10-29T15:30:00+05:30"),
+        port,
+        holidays=frozenset(),
         special_sessions=special,
     )
-    assert len(result.sent) == 1 and monday.alerts[0].session_date == date(2026, 11, 9)
-    assert list(_stopped_state().stops) == [ISIN]
-
-
-def test_session_end_skips_a_weekday_listed_as_a_special_session():
-    """A weekday special is closed to orders, so 15:30 does not alert that day either."""
-    thursday = date(2026, 11, 12)
-    port = Port()
-    assert (
-        risk.session_end_check(
-            _stopped_state(),
-            Clock("2026-11-12T15:30:00+05:30"),
-            port,
-            holidays=TABLE_2026,
-            special_sessions=frozenset({thursday}),
-        ).sent
-        == ()
+    assert len(first.sent) == 1
+    assert (port.alerts[0].isin, port.alerts[0].session_date, port.alerts[0].quantity) == (
+        ISIN,
+        friday,
+        20,
     )
-    assert port.alerts == []
-    regular = Port()
-    assert (
-        len(
-            risk.session_end_check(
-                _stopped_state(),
-                Clock("2026-11-12T15:30:00+05:30"),
-                regular,
-                holidays=TABLE_2026,
-                special_sessions=frozenset(),
-            ).sent
-        )
-        == 1
+    assert state.alerts_sent == [f"2027-10-29:{ISIN}"]
+    assert list(state.stops) == [ISIN]
+
+    duplicate = risk.session_end_check(
+        state,
+        Clock("2027-10-29T16:00:00+05:30"),
+        port,
+        holidays=frozenset(),
+        special_sessions=special,
     )
+    assert duplicate.sent == ()
+    assert len(port.alerts) == 1
+    assert state.alerts_sent == [f"2027-10-29:{ISIN}"]
+    assert list(state.stops) == [ISIN]
+
+    next_port = Port()
+    second = risk.session_end_check(
+        state,
+        Clock("2027-11-01T15:30:00+05:30"),
+        next_port,
+        holidays=frozenset(),
+        special_sessions=special,
+    )
+    assert len(second.sent) == 1
+    assert (next_port.alerts[0].isin, next_port.alerts[0].session_date, next_port.alerts[0].quantity) == (
+        ISIN,
+        monday,
+        20,
+    )
+    assert state.alerts_sent == [f"2027-10-29:{ISIN}", f"2027-11-01:{ISIN}"]
+    assert list(state.stops) == [ISIN]
