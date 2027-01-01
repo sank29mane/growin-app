@@ -774,6 +774,23 @@ def _class_body_nodes(tree: ast.AST) -> list[ast.AST]:
     return found
 
 
+def _units_with_origin(target: Any) -> list[tuple[set[str], ast.AST, dict[str, Any], bool]]:
+    """Like ``_units_of``, plus a flag that is True only for class-body statements.
+
+    Assigned member functions are walked through ``_units_of(fn)``, whose tree is an ``ast.Module``. Guessing
+    class-body origin from ``not isinstance(tree, _FUNCTION_NODES)`` would treat those functions as class bodies
+    and skip their non-repo globals. The flag is the origin, not the tree shape.
+    """
+    if inspect.isfunction(target):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
+        return [(_global_names(target.__code__), tree, target.__globals__, False)]
+    scope = vars(sys.modules[target.__module__])
+    tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
+    units = [(_ast_names(node), node, scope, False) for node in _outermost_function_nodes(tree)]
+    units += [(_ast_names(node), node, scope, True) for node in _class_body_nodes(tree)]
+    return units + [unit for fn in _assigned_members(target) for unit in _units_with_origin(fn)]
+
+
 def _units_of(target: Any) -> list[tuple[set[str], ast.AST, dict[str, Any]]]:
     """The code the CAS procedure fingerprint walks for one fingerprinted object, as (names read, syntax tree, globals).
 
@@ -783,14 +800,7 @@ def _units_of(target: Any) -> list[tuple[set[str], ast.AST, dict[str, Any]]]:
     defaults, nested-class headers) are walked too. Only the functions a framework attaches to the class at runtime
     (not in its source) are left out.
     """
-    if inspect.isfunction(target):
-        tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
-        return [(_global_names(target.__code__), tree, target.__globals__)]
-    scope = vars(sys.modules[target.__module__])
-    tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
-    units = [(_ast_names(node), node, scope) for node in _outermost_function_nodes(tree)]
-    units += [(_ast_names(node), node, scope) for node in _class_body_nodes(tree)]
-    return units + [unit for fn in _assigned_members(target) for unit in _units_of(fn)]
+    return [(names, tree, scope) for names, tree, scope, _ in _units_with_origin(target)]
 
 
 def _assigned_members(target: type) -> list[Any]:
@@ -830,13 +840,13 @@ def uncovered_dependencies() -> list[str]:
     problems: list[str] = []
     for name, owner, attr in cs.FINGERPRINTED:
         target = getattr(owner, attr)
-        for names, tree, module_globals in _units_of(target):
+        for names, _, module_globals, is_class_body in _units_with_origin(target):
             used = {n for n in names if n in module_globals and not n.startswith("__")
                     and not isinstance(module_globals[n], types.ModuleType)}
             # Class-body units also see third-party constructors (Field, ConfigDict). Those cannot change impl_sha256
-            # without a source edit; only repo-local helpers are fingerprint gaps. Function units keep the original
-            # check: a module-level function's tree is the parsed Module, not a FunctionDef.
-            if inspect.isclass(target) and not isinstance(tree, _FUNCTION_NODES):
+            # without a source edit; only repo-local helpers are fingerprint gaps. Function units, including assigned
+            # members whose tree is an ast.Module, keep the original global check.
+            if is_class_body:
                 used = {n for n in used if _repo_local_value(module_globals[n])}
             problems += [f"{name}: global {n}" for n in sorted(used - covered)]
             for cls in OWNER_CLASSES:
@@ -1099,6 +1109,25 @@ def test_cas_procedure_fingerprint_walk_reads_a_same_file_function_assigned_into
     assert local_imports_in_fingerprinted() == [
         "test.AssignedMethodHolder: local import import pilot_data.core as helper"
     ]
+
+
+def _assigned_helper_reads_stdlib_global(self: Any) -> Any:
+    return date.today()  # datetime.date is a test-module global and is not repo-local
+
+
+class _AssignedStdlibGlobalHolder:
+    method = _assigned_helper_reads_stdlib_global
+
+
+def test_cas_procedure_fingerprint_walk_keeps_the_global_check_on_an_assigned_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assigned members are function units (parsed Module trees). The class-body repo-local filter must not
+    skip a non-repo global they read, or ``method = helper`` would hide ``date`` the same way a class body hides Field."""
+    assert not _repo_local_value(date)
+    _fingerprint_only(monkeypatch, "test.AssignedStdlibGlobalHolder", _AssignedStdlibGlobalHolder)
+    problems = uncovered_dependencies()
+    assert "test.AssignedStdlibGlobalHolder: global date" in problems
 
 
 def test_cas_procedure_fingerprint_walk_reads_a_lambda_in_a_class(monkeypatch: pytest.MonkeyPatch) -> None:
