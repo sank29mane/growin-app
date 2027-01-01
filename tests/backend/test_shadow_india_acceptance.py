@@ -12,6 +12,7 @@ import cas_testkit as cas
 from shadow_india.acceptance import (
     ACCEPTANCE_LABEL,
     FILL_MODEL_ZERO_COVERAGE,
+    _match_booking_fill,
     evaluate_acceptance,
     render_entry_gate_report,
     render_shadow_report,
@@ -574,6 +575,7 @@ def _append_k3_trade(
     include_fill: bool = True,
     fill_after_booking: bool = False,
     fill_k3_outcome: str | None = "FILLED",
+    include_k3_qty: bool = True,
     fill_outcome: str = "FILLED",
     fill_attempt_id: str | None = None,
     fill_qty: str | None = None,
@@ -613,7 +615,8 @@ def _append_k3_trade(
     }
     if fill_k3_outcome is not None:
         fill_body["k3_outcome"] = fill_k3_outcome
-        fill_body["k3_filled_quantity"] = fill_qty if fill_qty is not None else qty
+        if include_k3_qty:
+            fill_body["k3_filled_quantity"] = fill_qty if fill_qty is not None else qty
     if include_fill and not fill_after_booking:
         store.append("fill_result", fill_body)
     store.append(
@@ -953,3 +956,254 @@ def test_cas_witness_partial_or_conflicting_none_tuple_fails_closed(tmp_path):
     assert not any(d.startswith("cas_witness_close_head_missing:") for d in result.defects)
     assert f"cas_witness_incomplete_none_tuple:s-{day1:%Y%m%d}" in result.defects
     assert f"cas_witness_incomplete_none_tuple:s-{day2:%Y%m%d}" in result.defects
+
+
+def test_booking_missing_k3_filled_quantity_fails_and_does_not_count(tmp_path):
+    """terra-r2-1: k3_filled_quantity must be explicit, valid, positive, non-bool, and match booking qty."""
+    registration, ledger, store, _ = open_started(tmp_path)
+    opened = EvidenceStore.open(tmp_path / "evidence", run_id=RUN, session_id=f"s-{SESSION:%Y%m%d}")
+    _append_k3_trade(
+        opened, ledger, day=SESSION, signal_id="sig-1", intent_id="i-buy", booking_id="bk-buy", attempt_id="att-buy",
+        symbol="AAA", isin=ISIN_A, side="BUY", leg="entry", qty="2", price="100", charges="1",
+        include_k3_qty=False,
+    )
+    _append_k3_trade(
+        opened, ledger, day=SESSION, signal_id="sig-1", intent_id="i-sell", booking_id="bk-sell", attempt_id="att-sell",
+        symbol="AAA", isin=ISIN_A, side="SELL", leg="exit", qty="2", price="110", charges="1",
+        include_k3_qty=False, write_signal=False, ledger_event_id=2, realised_pnl="18",
+    )
+    opened.append("mutation_check", {"qualifying": True, "as_of_date": SESSION.isoformat()})
+    opened.append("session_close", {"outcome": "ok"})
+    witness = write_witness(tmp_path / "witness.md", [witness_line(store), *_none_witness_lines(opened, SESSION)])
+    result = evaluate(tmp_path, registration, ledger, witness)
+    assert result.verdict == "NOT PASS"
+    assert "booking_fill_payload_mismatch:bk-buy" in result.defects
+    assert "booking_fill_payload_mismatch:bk-sell" in result.defects
+    assert result.filled_entry_intents == ()
+    assert result.completed_exit_isins == ()
+
+    # Direct check for null, bool, float, zero, negative, and malformed strings.
+    b_intent = {
+        "seq": 5, "attempt_id": "att-1",
+        "schedule_sha256": "a" * 64, "scenario_set_sha256": "b" * 64,
+    }
+    for bad_qty in (None, True, False, 2.0, "0", "-2", "bad", ""):
+        defects: list[str] = []
+        prior_fill = {
+            "seq": 4, "intent_id": "i-1", "attempt_id": "att-1",
+            "k3_outcome": "FILLED", "filled_quantity": "2", "price": "100", "charges": "1",
+            "schedule_sha256": "a" * 64, "scenario_set_sha256": "b" * 64,
+            "k3_filled_quantity": bad_qty,
+        }
+        matched = _match_booking_fill(
+            bid="bk-x", iid="i-1", b_intent=b_intent,
+            cum_qty=Decimal("2"), price=Decimal("100"), charges=Decimal("1"),
+            prior_fills=[prior_fill], defects=defects,
+        )
+        assert matched is None, bad_qty
+        assert defects == ["booking_fill_payload_mismatch:bk-x"], bad_qty
+
+
+def test_reopen_in_excluded_session_does_not_credit_earlier_qualifying_entry(tmp_path):
+    """terra-r2-2: inventory provenance is FIFO-tracked so a qualifying SELL cannot credit a closed-out entry."""
+    registration, ledger, store, _ = open_started(tmp_path)
+    root = tmp_path / "evidence"
+    lines = [witness_line(store)]
+
+    # S1 (qualifying): BUY 2 AAA
+    d1 = SESSION
+    s1 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d1:%Y%m%d}")
+    s1.append("non_evaluation_day", {"as_of_date": d1.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s1, ledger, day=d1, signal_id="sig-1", intent_id="i-buy-1", booking_id="bk-buy-1", attempt_id="att-buy-1",
+        symbol="AAA", isin=ISIN_A, side="BUY", leg="entry", qty="2", price="100", charges="1", ledger_event_id=1,
+    )
+    s1.append("mutation_check", {"qualifying": True, "as_of_date": d1.isoformat()})
+    s1.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s1, d1))
+
+    # S2 (excluded): SELL 2 AAA (flat)
+    d2 = SESSION + timedelta(days=1)
+    s2 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d2:%Y%m%d}")
+    s2.append("session_excluded", {"code": "mint_ambiguous", "excluded_from_qualification": True})
+    s2.append("non_evaluation_day", {"as_of_date": d2.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s2, ledger, day=d2, signal_id="sig-1", intent_id="i-sell-2", booking_id="bk-sell-2", attempt_id="att-sell-2",
+        symbol="AAA", isin=ISIN_A, side="SELL", leg="exit", qty="2", price="105", charges="1",
+        write_signal=False, ledger_event_id=2, realised_pnl="8",
+    )
+    s2.append("mutation_check", {"qualifying": True, "as_of_date": d2.isoformat()})
+    s2.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s2, d2))
+
+    # S3 (excluded): BUY 2 AAA (reopen)
+    d3 = SESSION + timedelta(days=2)
+    s3 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d3:%Y%m%d}")
+    s3.append("session_excluded", {"code": "mint_ambiguous", "excluded_from_qualification": True})
+    s3.append("non_evaluation_day", {"as_of_date": d3.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s3, ledger, day=d3, signal_id="sig-3", intent_id="i-buy-3", booking_id="bk-buy-3", attempt_id="att-buy-3",
+        symbol="AAA", isin=ISIN_A, side="BUY", leg="entry", qty="2", price="102", charges="1", ledger_event_id=3,
+    )
+    s3.append("mutation_check", {"qualifying": True, "as_of_date": d3.isoformat()})
+    s3.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s3, d3))
+
+    # S4 (qualifying): SELL 2 AAA (closes only the excluded S3 lot)
+    d4 = SESSION + timedelta(days=3)
+    s4 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d4:%Y%m%d}")
+    s4.append("non_evaluation_day", {"as_of_date": d4.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s4, ledger, day=d4, signal_id="sig-3", intent_id="i-sell-4", booking_id="bk-sell-4", attempt_id="att-sell-4",
+        symbol="AAA", isin=ISIN_A, side="SELL", leg="exit", qty="2", price="110", charges="1",
+        write_signal=False, ledger_event_id=4, realised_pnl="14",
+    )
+    s4.append("mutation_check", {"qualifying": True, "as_of_date": d4.isoformat()})
+    s4.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s4, d4))
+
+    witness = write_witness(tmp_path / "witness.md", lines)
+    result = evaluate(tmp_path, registration, ledger, witness)
+    assert result.verdict == "NOT PASS"
+    assert set(result.qualifying_sessions) == {f"s-{d1:%Y%m%d}", f"s-{d4:%Y%m%d}"}
+    assert set(result.excluded_sessions) == {f"s-{d2:%Y%m%d}", f"s-{d3:%Y%m%d}"}
+    assert not any(d.startswith("booking_") for d in result.defects)
+    assert "account_recompute_cash_mismatch" not in result.defects
+    assert "account_recompute_positions_mismatch" not in result.defects
+    assert "account_recompute_realised_pnl_mismatch" not in result.defects
+    assert result.filled_entry_intents == ("i-buy-1",)
+    assert result.completed_exit_isins == ()
+    assert "exit_coverage_not_met" in result.defects
+
+
+def test_partial_close_and_mixed_lot_provenance(tmp_path):
+    """terra-r2-2: qualifying partial closes count when flat; mixed excluded+qualifying lots do not."""
+    registration, ledger, store, _ = open_started(tmp_path)
+    root = tmp_path / "evidence"
+    lines = [witness_line(store)]
+
+    # ISIN_A: qualifying BUY 2 -> qualifying SELL 1 -> qualifying SELL 1 (counts!)
+    d1 = SESSION
+    s1 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d1:%Y%m%d}")
+    s1.append("non_evaluation_day", {"as_of_date": d1.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s1, ledger, day=d1, signal_id="sig-a", intent_id="i-a-buy", booking_id="bk-a-buy", attempt_id="att-a-buy",
+        symbol="AAA", isin=ISIN_A, side="BUY", leg="entry", qty="2", price="100", charges="1", ledger_event_id=1,
+    )
+    _append_k3_trade(
+        s1, ledger, day=d1, signal_id="sig-b", intent_id="i-b-buy", booking_id="bk-b-buy", attempt_id="att-b-buy",
+        symbol="BBB", isin=ISIN_B, side="BUY", leg="entry", qty="1", price="50", charges="1", ledger_event_id=2,
+    )
+    s1.append("mutation_check", {"qualifying": True, "as_of_date": d1.isoformat()})
+    s1.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s1, d1))
+
+    # Excluded session adds 1 share of BBB (taints BBB).
+    d2 = SESSION + timedelta(days=1)
+    s2 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d2:%Y%m%d}")
+    s2.append("session_excluded", {"code": "mint_ambiguous", "excluded_from_qualification": True})
+    s2.append("non_evaluation_day", {"as_of_date": d2.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s2, ledger, day=d2, signal_id="sig-b2", intent_id="i-b-buy2", booking_id="bk-b-buy2", attempt_id="att-b-buy2",
+        symbol="BBB", isin=ISIN_B, side="BUY", leg="entry", qty="1", price="52", charges="1", ledger_event_id=3,
+    )
+    s2.append("mutation_check", {"qualifying": True, "as_of_date": d2.isoformat()})
+    s2.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s2, d2))
+
+    # Qualifying partial close of AAA (1 of 2).
+    d3 = SESSION + timedelta(days=2)
+    s3 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d3:%Y%m%d}")
+    s3.append("non_evaluation_day", {"as_of_date": d3.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s3, ledger, day=d3, signal_id="sig-a", intent_id="i-a-sell1", booking_id="bk-a-sell1", attempt_id="att-a-sell1",
+        symbol="AAA", isin=ISIN_A, side="SELL", leg="exit", qty="1", price="110", charges="0.5",
+        write_signal=False, ledger_event_id=4, realised_pnl="9",
+    )
+    s3.append("mutation_check", {"qualifying": True, "as_of_date": d3.isoformat()})
+    s3.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s3, d3))
+
+    # Qualifying final close of AAA (remaining 1 -> counts) and mixed close of BBB (2 -> tainted, does NOT count).
+    d4 = SESSION + timedelta(days=3)
+    s4 = EvidenceStore.open(root, run_id=RUN, session_id=f"s-{d4:%Y%m%d}")
+    s4.append("non_evaluation_day", {"as_of_date": d4.isoformat(), "reason": "cadence"})
+    _append_k3_trade(
+        s4, ledger, day=d4, signal_id="sig-a", intent_id="i-a-sell2", booking_id="bk-a-sell2", attempt_id="att-a-sell2",
+        symbol="AAA", isin=ISIN_A, side="SELL", leg="exit", qty="1", price="110", charges="0.5",
+        write_signal=False, ledger_event_id=5, realised_pnl="9",
+    )
+    _append_k3_trade(
+        s4, ledger, day=d4, signal_id="sig-b", intent_id="i-b-sell", booking_id="bk-b-sell", attempt_id="att-b-sell",
+        symbol="BBB", isin=ISIN_B, side="SELL", leg="exit", qty="2", price="60", charges="1",
+        write_signal=False, ledger_event_id=6, realised_pnl="15",
+    )
+    s4.append("mutation_check", {"qualifying": True, "as_of_date": d4.isoformat()})
+    s4.append("session_close", {"outcome": "ok"})
+    lines.extend(_none_witness_lines(s4, d4))
+
+    witness = write_witness(tmp_path / "witness.md", lines)
+    result = evaluate(tmp_path, registration, ledger, witness)
+    assert set(result.qualifying_sessions) == {f"s-{d1:%Y%m%d}", f"s-{d3:%Y%m%d}", f"s-{d4:%Y%m%d}"}
+    assert set(result.excluded_sessions) == {f"s-{d2:%Y%m%d}"}
+    assert not any(d.startswith("booking_") for d in result.defects)
+    assert result.filled_entry_intents == ("i-a-buy", "i-b-buy")
+    assert result.completed_exit_isins == (ISIN_A,)
+
+
+@pytest.mark.parametrize(
+    "bad_line_kind",
+    [
+        "snap_none",
+        "snap_other_hex",
+        "snap_malformed",
+        "snap_empty",
+        "idx_none",
+        "pv_conflict",
+        "pv_none",
+    ],
+)
+def test_cas_witness_same_line_pin_conflict_or_malformed_fails_closed(tmp_path, monkeypatch, bad_line_kind):
+    """terra-r2-3: multiple occurrences or malformed pin values on one witness line set pin_conflict."""
+    cas_dir = tmp_path / "casworld"
+    cas_dir.mkdir(parents=True, exist_ok=True)
+    world = cas.make_world(cas_dir, monkeypatch, approve=True, icici_days=(cas.D,))
+    imported = world.import_(cas.D)
+    registration, ledger, store, verified = open_started(tmp_path)
+    day = cas.D
+    opened = EvidenceStore.open(tmp_path / "evidence", run_id=RUN, session_id=f"s-{day:%Y%m%d}")
+    opened.append("non_evaluation_day", {"as_of_date": day.isoformat(), "reason": "cadence"})
+    opened.append("fill_result", {
+        "intent_id": "i1", "attempt_id": "a1", "outcome": "INCONCLUSIVE", "reason": "unfilled",
+        "cas_class": "cas", "snapshot_sha256": imported.raw_sha256, "index_sha256": imported.index_sha256,
+        "procedure_version": 1, "spec_sha256": verified.spec_sha256, "impl_sha256": verified.impl_sha256,
+        "icici_snapshot_sha256": world.icici_sha[cas.D], "icici_row_sha256": "1" * 64,
+    })
+    opened.append("mutation_check", {"qualifying": True})
+    opened.append("session_close", {"outcome": "ok"})
+
+    snap_line = f"snapshot_sha256={imported.raw_sha256}"
+    idx_line = f"index_sha256={imported.index_sha256}"
+    pv_line = "procedure_version=1"
+    if bad_line_kind == "snap_none":
+        snap_line = f"snapshot_sha256={imported.raw_sha256} snapshot_sha256=none"
+    elif bad_line_kind == "snap_other_hex":
+        snap_line = f"snapshot_sha256={imported.raw_sha256} snapshot_sha256={'b' * 64}"
+    elif bad_line_kind == "snap_malformed":
+        snap_line = f"snapshot_sha256={imported.raw_sha256} snapshot_sha256=nothex"
+    elif bad_line_kind == "snap_empty":
+        snap_line = f"snapshot_sha256={imported.raw_sha256} snapshot_sha256="
+    elif bad_line_kind == "idx_none":
+        idx_line = f"index_sha256={imported.index_sha256} index_sha256=none"
+    elif bad_line_kind == "pv_conflict":
+        pv_line = "procedure_version=1 procedure_version=2"
+    elif bad_line_kind == "pv_none":
+        pv_line = "procedure_version=1 procedure_version=none"
+
+    witness = write_witness(
+        tmp_path / "witness.md",
+        [witness_line(store), f"s-{day:%Y%m%d}", witness_line(opened), snap_line, idx_line, pv_line],
+    )
+    result = evaluate(tmp_path, registration, ledger, witness, cas_root=world.root)
+    assert result.verdict == "NOT PASS"
+    assert f"cas_witness_pin_conflict:s-{day:%Y%m%d}" in result.defects

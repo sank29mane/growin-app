@@ -51,6 +51,11 @@ FILL_MODEL_ZERO_COVERAGE = "fill_model_zero_coverage"
 _WITNESS_LINE = re.compile(r"\bwitness run=(\S+) seq=(\d+) head=([0-9a-f]{64})\b")
 _DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _SESSION_ID_RE = re.compile(r"\b(s-\d{8})\b")
+_SNAP_FIELD_RE = re.compile(r"\b(?:snapshot_sha256|raw_sha256)\s*[:=]\s*`?([^\s`,;|]*)`?", re.IGNORECASE)
+_IDX_FIELD_RE = re.compile(r"\bindex_sha256\s*[:=]\s*`?([^\s`,;|]*)`?", re.IGNORECASE)
+_PV_FIELD_RE = re.compile(r"\bprocedure_version\s*[:=]\s*`?([^\s`,;|]*)`?", re.IGNORECASE)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_DIGITS_RE = re.compile(r"^\d+\Z")
 _EXIT_OR_SWING_ISIN = re.compile(
     r"^(?:exit-(?:halve|stop|flatten)-\d{8}|swing-\d{8})-([A-Z]{2}[A-Z0-9]{9}[0-9])(?:-t[1-9][0-9]*)?\Z"
 )
@@ -198,47 +203,53 @@ def _parse_witness_rows(
                 current_sid = mapped
         if current_sid is None:
             continue
-        snap_m = re.search(r"(?:snapshot_sha256|raw_sha256)\s*[:=]\s*`?([0-9a-f]{64}|none)`?", line, re.IGNORECASE)
-        idx_m = re.search(r"index_sha256\s*[:=]\s*`?([0-9a-f]{64}|none)`?", line, re.IGNORECASE)
-        pv_m = re.search(r"procedure_version\s*[:=]\s*`?(\d+|none)`?", line, re.IGNORECASE)
-        if snap_m or idx_m or pv_m:
+        snap_matches = list(_SNAP_FIELD_RE.finditer(line))
+        idx_matches = list(_IDX_FIELD_RE.finditer(line))
+        pv_matches = list(_PV_FIELD_RE.finditer(line))
+        if snap_matches or idx_matches or pv_matches:
             snap_val, idx_val, pv_val, none_flag, snap_none, idx_none, pv_none, conflict = cas_meta.get(
                 current_sid, (None, None, None, False, False, False, False, False)
             )
-            if snap_m:
+            for snap_m in snap_matches:
                 raw_s = snap_m.group(1).lower()
                 if raw_s == "none":
                     if snap_val is not None:
                         conflict = True
                     snap_none = True
                     none_flag = True
-                else:
+                elif _HEX64_RE.fullmatch(raw_s):
                     if snap_none or (snap_val is not None and snap_val != raw_s):
                         conflict = True
                     snap_val = raw_s
-            if idx_m:
+                else:
+                    conflict = True
+            for idx_m in idx_matches:
                 raw_i = idx_m.group(1).lower()
                 if raw_i == "none":
                     if idx_val is not None:
                         conflict = True
                     idx_none = True
                     none_flag = True
-                else:
+                elif _HEX64_RE.fullmatch(raw_i):
                     if idx_none or (idx_val is not None and idx_val != raw_i):
                         conflict = True
                     idx_val = raw_i
-            if pv_m:
+                else:
+                    conflict = True
+            for pv_m in pv_matches:
                 raw_p = pv_m.group(1).lower()
                 if raw_p == "none":
                     if pv_val is not None:
                         conflict = True
                     pv_none = True
                     none_flag = True
-                else:
+                elif _DIGITS_RE.fullmatch(raw_p):
                     parsed_p = int(raw_p)
                     if pv_none or (pv_val is not None and pv_val != parsed_p):
                         conflict = True
                     pv_val = parsed_p
+                else:
+                    conflict = True
             cas_meta[current_sid] = (snap_val, idx_val, pv_val, none_flag, snap_none, idx_none, pv_none, conflict)
 
     out: dict[str, WitnessSessionRow] = {}
@@ -654,14 +665,14 @@ def _match_booking_fill(
         fr_qty = _parse_optional_dec(fr.get("filled_quantity"))
         fr_price = _parse_optional_dec(fr.get("price"))
         fr_charges = _parse_optional_dec(fr.get("charges"))
-        fr_k3_raw = fr.get("k3_filled_quantity")
-        fr_k3_qty = _parse_optional_dec(fr_k3_raw) if fr_k3_raw is not None else cum_qty
+        fr_k3_qty = _parse_optional_dec(fr.get("k3_filled_quantity"))
         if (
             fr.get("intent_id") == iid
             and fr_qty is not None
             and fr_price is not None
             and fr_charges is not None
             and fr_k3_qty is not None
+            and fr_k3_qty > 0
             and fr_qty == cum_qty
             and fr_k3_qty == cum_qty
             and fr_price == price
@@ -686,14 +697,13 @@ def _recompute_and_check_integrity(
     Decimal | None,
     Decimal | None,
     Decimal | None,
-    list[tuple[str, str, tuple[str, ...]]],
-    list[tuple[str, tuple[str, ...]]],
+    list[tuple[str, str, str, Decimal, Decimal, str, tuple[str, ...]]],
 ]:
     """Fold evidence in ``seq`` order, check SL-9, terminal reservations, overfill/oversell, cross-store, and Decimal balances.
 
-    Returns ``(recomputed_cash, recomputed_reserved, recomputed_realised_pnl, verified_entry_events, verified_exit_events)``.
-    Coverage events are returned un-filtered with their ``(intent_sid, fill_sid, booking_intent_sid, booking_done_sid)``
-    so the caller filters strictly to eligible qualifying sessions after classification.
+    Returns ``(recomputed_cash, recomputed_reserved, recomputed_realised_pnl, booking_lot_events)``.
+    Each booking event carries ``(side, intent_id, isin, delta, remaining, verified_leg, sids)`` in chronological
+    order so the caller can track per-ISIN FIFO lot provenance strictly across qualifying sessions after classification.
     """
 
     signals: dict[str, Mapping[str, Any]] = {
@@ -718,8 +728,7 @@ def _recompute_and_check_integrity(
     booking_done_ids: set[str] = set()
 
     positions: dict[str, list[Decimal]] = {}  # ticker -> [qty, cost]
-    verified_entry_events: list[tuple[str, str, tuple[str, ...]]] = []
-    verified_exit_events: list[tuple[str, tuple[str, ...]]] = []
+    booking_lot_events: list[tuple[str, str, str, Decimal, Decimal, str, tuple[str, ...]]] = []
     seen_fill_results_by_intent: dict[str, list[Mapping[str, Any]]] = {}
 
     net_cash_out = Decimal("0")
@@ -853,14 +862,18 @@ def _recompute_and_check_integrity(
                     release_amt = delta * lim
                     order_reserved_used[iid] = used + release_amt
                 reserved_cash -= release_amt
-                if matched_fill is not None and str(intent.get("leg") or "") == "entry":
-                    sids = (
+                sids = (
+                    (
                         str(intent.get("session_id") or ""),
                         str(matched_fill.get("session_id") or ""),
                         str(b_intent.get("session_id") or ""),
                         str(record.get("session_id") or ""),
                     )
-                    verified_entry_events.append((iid, isin, sids))
+                    if matched_fill is not None
+                    else ()
+                )
+                verified_leg = "entry" if matched_fill is not None and str(intent.get("leg") or "") == "entry" else ""
+                booking_lot_events.append(("BUY", iid, isin, delta, held + delta, verified_leg, sids))
             elif side == "SELL":
                 if delta > held:
                     defects.append(f"oversell:{iid}")
@@ -873,14 +886,18 @@ def _recompute_and_check_integrity(
                 realised_pnl_total += net_proceeds - cost_removed
                 net_cash_out -= net_proceeds
                 positions[ticker] = [remaining, remaining_cost]
-                if matched_fill is not None and remaining == 0:
-                    sids = (
+                sids = (
+                    (
                         str(intent.get("session_id") or ""),
                         str(matched_fill.get("session_id") or ""),
                         str(b_intent.get("session_id") or ""),
                         str(record.get("session_id") or ""),
                     )
-                    verified_exit_events.append((isin, sids))
+                    if matched_fill is not None
+                    else ()
+                )
+                verified_leg = "verified_exit" if matched_fill is not None else ""
+                booking_lot_events.append(("SELL", iid, isin, delta, remaining, verified_leg, sids))
             else:
                 defects.append(f"unknown_side:{iid}")
             booked_cum[iid] = cum_qty
@@ -960,7 +977,7 @@ def _recompute_and_check_integrity(
             if latest_cash != recomputed_cash:
                 defects.append("account_snapshot_cash_mismatch")
 
-    return recomputed_cash, reserved_cash, realised_pnl_total, verified_entry_events, verified_exit_events
+    return recomputed_cash, reserved_cash, realised_pnl_total, booking_lot_events
 
 
 # --- main evaluator ----------------------------------------------------------------------------------
@@ -1037,7 +1054,7 @@ def evaluate_acceptance(
         ledger = None
     else:
         ledger = _read_ledger_snapshot(ledger_path, run_id, defects)
-    recomputed_cash, recomputed_reserved, recomputed_pnl, verified_entry_events, verified_exit_events = (
+    recomputed_cash, recomputed_reserved, recomputed_pnl, booking_lot_events = (
         _recompute_and_check_integrity(records, ledger, defects)
     )
 
@@ -1261,21 +1278,43 @@ def evaluate_acceptance(
         )
 
     qualifying_set = set(qualifying_sessions)
-    filled_entries = {
-        iid
-        for iid, _isin, sids in verified_entry_events
-        if all(s in qualifying_set for s in sids)
-    }
-    opened_in_qualifying_isins = {
-        isin
-        for _iid, isin, sids in verified_entry_events
-        if all(s in qualifying_set for s in sids)
-    }
-    completed_exits = {
-        isin
-        for isin, sids in verified_exit_events
-        if isin in opened_in_qualifying_isins and all(s in qualifying_set for s in sids)
-    }
+    open_lots: dict[str, list[list[Any]]] = {}
+    filled_entries: set[str] = set()
+    completed_exits: set[str] = set()
+    for side, iid, isin, delta, remaining, verified_leg, sids in booking_lot_events:
+        all_qualifying = bool(sids) and all(s in qualifying_set for s in sids)
+        if side == "BUY":
+            is_qual_entry = verified_leg == "entry" and all_qualifying
+            if is_qual_entry:
+                filled_entries.add(iid)
+            open_lots.setdefault(isin, []).append([delta, is_qual_entry])
+        elif side == "SELL":
+            lots = open_lots.get(isin, [])
+            to_consume = delta
+            consumed_qualifying = Decimal("0")
+            consumed_non_qualifying = Decimal("0")
+            while to_consume > 0 and lots:
+                lot = lots[0]
+                take = min(lot[0], to_consume)
+                if lot[1]:
+                    consumed_qualifying += take
+                else:
+                    consumed_non_qualifying += take
+                lot[0] -= take
+                to_consume -= take
+                if lot[0] == 0:
+                    lots.pop(0)
+            if remaining == 0 and not lots:
+                open_lots.pop(isin, None)
+            if (
+                verified_leg == "verified_exit"
+                and all_qualifying
+                and remaining == 0
+                and to_consume == 0
+                and consumed_qualifying > 0
+                and consumed_non_qualifying == 0
+            ):
+                completed_exits.add(isin)
     all_booked_k3 = len(filled_entries)
 
     attempted_sessions = len(qualifying_sessions) + len(cas_incomplete_sessions)

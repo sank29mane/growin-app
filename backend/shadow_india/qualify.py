@@ -60,6 +60,9 @@ _SESSION_HEAD = re.compile(r"^###\s+Session\s+(\d+)\s*:\s*(.+?)\s*$", re.MULTILI
 _RESULT_LINE = re.compile(r"^\s*(?:[-*]\s*)?RESULT\b[:\s]+(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
 _RATIO_LINE = re.compile(r"\bratio\s+([0-9]+(?:\.[0-9]+)?|none)\b", re.IGNORECASE)
 _ROWS_LINE = re.compile(r"\brows\s+(\d+|unknown)\b", re.IGNORECASE)
+_HEADING_RE = re.compile(r"(?m)^#+\s+[^\n]*$")
+_PRE_CLOSE_HEADING_RE = re.compile(r"\bpre[- ]close\b", re.IGNORECASE)
+_POST_CLOSE_HEADING_RE = re.compile(r"\bpost[- ]close\b", re.IGNORECASE)
 
 # 64-02 verification break-proofs: 1-27 plus Task 2b plants 28-35 with 29a and 29b (36 distinct ids).
 EXPECTED_64_02_BREAK_PROOFS: tuple[str, ...] = (
@@ -528,13 +531,36 @@ def _check_qp2b(
 
 
 def _probe_sections(probe_text: str) -> tuple[str, str]:
-    pre_match = re.search(r"(?im)^#+\s*.*pre[- ]close\b[^\n]*", probe_text)
-    post_match = re.search(r"(?im)^#+\s*.*post[- ]close\b[^\n]*", probe_text)
-    if pre_match is None or post_match is None:
-        raise QualifyRefused("QP_2_NOT_MET", field="post_close" if post_match is None else "pre_close")
-    if pre_match.start() < post_match.start():
-        return probe_text[pre_match.end() : post_match.start()], probe_text[post_match.end() :]
-    return probe_text[pre_match.end() :], probe_text[post_match.end() : pre_match.start()]
+    headings = list(_HEADING_RE.finditer(probe_text))
+    pre_indices: list[int] = []
+    post_indices: list[int] = []
+    for idx, match in enumerate(headings):
+        heading = match.group(0)
+        is_pre = bool(_PRE_CLOSE_HEADING_RE.search(heading))
+        is_post = bool(_POST_CLOSE_HEADING_RE.search(heading))
+        if is_pre and is_post:
+            raise QualifyRefused("QP_2_NOT_MET", field="ambiguous_heading")
+        if is_pre:
+            pre_indices.append(idx)
+        elif is_post:
+            post_indices.append(idx)
+    if len(pre_indices) != 1:
+        raise QualifyRefused("QP_2_NOT_MET", field="pre_close")
+    if len(post_indices) != 1:
+        raise QualifyRefused("QP_2_NOT_MET", field="post_close")
+
+    def _slice(idx: int) -> str:
+        start = headings[idx].end()
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(probe_text)
+        return probe_text[start:end]
+
+    pre_sec = _slice(pre_indices[0])
+    post_sec = _slice(post_indices[0])
+    if not pre_sec.strip():
+        raise QualifyRefused("QP_2_NOT_MET", field="pre_close")
+    if not post_sec.strip():
+        raise QualifyRefused("QP_2_NOT_MET", field="post_close")
+    return pre_sec, post_sec
 
 
 def _validate_probe_results(text: str, *, field_missing: str) -> None:

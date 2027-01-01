@@ -701,6 +701,57 @@ def test_qp2_empty_pre_close_with_complete_post_close_refuses(tmp_path):
         assert caught.value.field == expected_field, name
 
 
+def test_qp2_duplicate_or_ambiguous_headings_and_trailing_section_refuse(tmp_path):
+    """terra-r2-4: _probe_sections requires exactly one pre-close and one post-close heading, stopping at the next heading."""
+    cases = {
+        "valid_pre_empty_post_dup_pre": (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n\n"
+            "## pre-close\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "pre_close",
+        ),
+        "dup_post": (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n"
+            "## post-close\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "post_close",
+        ),
+        "ambiguous_heading": (
+            "# pre-close and post-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "ambiguous_heading",
+        ),
+        "empty_post_with_trailing_notes": (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n\n"
+            "## notes\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "post_close",
+        ),
+    }
+    for name, (content, expected_field) in cases.items():
+        path = write_registration(tmp_path / name, probe=content)
+        with pytest.raises(QualifyRefused) as caught:
+            verify(path)
+        assert caught.value.code == "QP_2_NOT_MET", name
+        assert caught.value.field == expected_field, name
+
+
 def test_start_run_partial_init_crash_leaves_no_wedged_dir_and_retries_cleanly(tmp_path, monkeypatch):
     """terra-r1-6: atomic staging avoids wedging run_id after mid-init crash and cleans stale staging dirs."""
     path = write_registration(tmp_path)
