@@ -11,9 +11,12 @@ Pure over local files and read-only SQLite: no network, no subprocess, no clock,
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import re
+import shutil
 import sqlite3
 import zlib
 from dataclasses import dataclass, field
@@ -31,9 +34,14 @@ from pilot_data import cas_snapshots as _cas_snapshots
 
 from . import policy
 from .evidence import (
+    DIR_MODE,
     GENESIS,
     EvidenceError,
+    EvidenceRefused,
     EvidenceStore,
+    _RUN_ID,
+    _fsync_dir,
+    _refuse_unsafe_root,
     read_records,
 )
 
@@ -520,13 +528,40 @@ def _check_qp2b(
 
 
 def _probe_sections(probe_text: str) -> tuple[str, str]:
-    pre_match = re.search(r"(?im)^#+\s*.*pre[- ]close\b", probe_text)
-    post_match = re.search(r"(?im)^#+\s*.*post[- ]close\b", probe_text)
+    pre_match = re.search(r"(?im)^#+\s*.*pre[- ]close\b[^\n]*", probe_text)
+    post_match = re.search(r"(?im)^#+\s*.*post[- ]close\b[^\n]*", probe_text)
     if pre_match is None or post_match is None:
         raise QualifyRefused("QP_2_NOT_MET", field="post_close" if post_match is None else "pre_close")
     if pre_match.start() < post_match.start():
         return probe_text[pre_match.end() : post_match.start()], probe_text[post_match.end() :]
     return probe_text[pre_match.end() :], probe_text[post_match.end() : pre_match.start()]
+
+
+def _validate_probe_results(text: str, *, field_missing: str) -> None:
+    results = _RESULT_LINE.findall(text)
+    if not results:
+        raise QualifyRefused("QP_2_NOT_MET", field=field_missing)
+    for res in results:
+        if "FAIL" in res.upper() or "PASS" not in res.upper():
+            raise QualifyRefused("QP_2_NOT_MET", field="result")
+
+
+def _validate_probe_calls(lines: Sequence[str], *, field_missing: str) -> None:
+    call_lines = [line for line in lines if line.lstrip().startswith(("answer ", "symbol "))]
+    if not call_lines:
+        raise QualifyRefused("QP_2_NOT_MET", field=field_missing)
+    for line in call_lines:
+        if "sha256 verified" not in line:
+            raise QualifyRefused("QP_2_NOT_MET", field="sha256_verified")
+        if line.lstrip().startswith("answer "):
+            # S-8 is the holiday check (empty=true allowed, 0 rows expected). All other trading-date bar steps need rows > 0.
+            parts = line.split()
+            step = parts[1] if len(parts) > 1 else ""
+            kind = parts[2] if len(parts) > 2 else ""
+            if kind in ("intraday", "daily") and step != "S-8":
+                row_m = _ROWS_LINE.search(line)
+                if row_m is None or row_m.group(1) == "unknown" or int(row_m.group(1)) <= 0:
+                    raise QualifyRefused("QP_2_NOT_MET", field="row_count")
 
 
 def _check_qp2(
@@ -568,35 +603,18 @@ def _check_qp2(
 
     _, probe_bytes, _ = _read_hashed_file(probe_ref, base_dirs, qp_code="QP_2_NOT_MET", prefix="QP-2.probe")
     probe_text = probe_bytes.decode("utf-8", errors="replace")
-    _pre_sec, post_sec = _probe_sections(probe_text)
+    pre_sec, post_sec = _probe_sections(probe_text)
+    if not pre_sec.strip():
+        raise QualifyRefused("QP_2_NOT_MET", field="pre_close")
     if not post_sec.strip():
         raise QualifyRefused("QP_2_NOT_MET", field="post_close")
 
-    results = _RESULT_LINE.findall(probe_text)
-    if not results:
-        raise QualifyRefused("QP_2_NOT_MET", field="result")
-    for res in results:
-        if "FAIL" in res.upper() or "PASS" not in res.upper():
-            raise QualifyRefused("QP_2_NOT_MET", field="result")
+    for section_name, section_text in (("pre_close", pre_sec), ("post_close", post_sec)):
+        _validate_probe_results(section_text, field_missing=section_name)
+        _validate_probe_calls(section_text.splitlines(), field_missing=section_name)
 
-    call_lines = [
-        line for line in probe_text.splitlines()
-        if line.lstrip().startswith(("answer ", "symbol "))
-    ]
-    if not call_lines:
-        raise QualifyRefused("QP_2_NOT_MET", field="probe_calls")
-    for line in call_lines:
-        if "sha256 verified" not in line:
-            raise QualifyRefused("QP_2_NOT_MET", field="sha256_verified")
-        if line.lstrip().startswith("answer "):
-            # S-8 is the holiday check (empty=true allowed, 0 rows expected). All other trading-date bar steps need rows > 0.
-            parts = line.split()
-            step = parts[1] if len(parts) > 1 else ""
-            kind = parts[2] if len(parts) > 2 else ""
-            if kind in ("intraday", "daily") and step != "S-8":
-                row_m = _ROWS_LINE.search(line)
-                if row_m is None or row_m.group(1) == "unknown" or int(row_m.group(1)) <= 0:
-                    raise QualifyRefused("QP_2_NOT_MET", field="row_count")
+    _validate_probe_results(probe_text, field_missing="result")
+    _validate_probe_calls(probe_text.splitlines(), field_missing="probe_calls")
 
     ratio_lines = [line for line in probe_text.splitlines() if _RATIO_LINE.search(line)]
     if not ratio_lines:
@@ -1046,6 +1064,48 @@ def check_simulation_ledger_identity(ledger_path: Path, run_id: str) -> Decimal:
         conn.close()
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _cleanup_stale_staging_dirs(root_path: Path, run_id: str) -> None:
+    prefix = f".staging-{run_id}-"
+    if not root_path.is_dir():
+        return
+    for child in sorted(root_path.iterdir()):
+        if not child.is_dir() or not child.name.startswith(prefix):
+            continue
+        rest = child.name[len(prefix) :]
+        parts = rest.split("-", 1)
+        if not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if _pid_alive(pid):
+            continue
+        shutil.rmtree(child, ignore_errors=True)
+
+
+def _create_staging_parent(root_path: Path, run_id: str) -> Path:
+    pid = os.getpid()
+    seq = 0
+    while True:
+        candidate = root_path / f".staging-{run_id}-{pid}-{seq}"
+        try:
+            os.mkdir(candidate, DIR_MODE)
+            os.chmod(candidate, DIR_MODE)
+            return candidate
+        except FileExistsError:
+            seq += 1
+
+
 def check_no_unresolved_aborts(root: Path, resolved_aborts: Mapping[str, str] | None = None) -> None:
     """OI-8 / D-19: refuse a new qualifying run when an earlier run under ``root`` holds an unresolved abort."""
 
@@ -1053,7 +1113,7 @@ def check_no_unresolved_aborts(root: Path, resolved_aborts: Mapping[str, str] | 
     if not root.is_dir():
         return
     for child in sorted(root.iterdir()):
-        if not child.is_dir() or not (child / "manifest.json").exists():
+        if child.name.startswith(".") or not child.is_dir() or not (child / "manifest.json").exists():
             continue
         aborted = (child / "abort.json").exists() or any(
             p.name.startswith("evidence.anchor.aborted.") for p in child.iterdir()
@@ -1061,7 +1121,11 @@ def check_no_unresolved_aborts(root: Path, resolved_aborts: Mapping[str, str] | 
         if not aborted:
             try:
                 records = read_records(root, child.name)
-                aborted = policy.state_from_records(records).aborted
+                has_owed_mutation_abort = any(
+                    r.get("kind") == "mutation_check" and bool(r.get("abort_text"))
+                    for r in records
+                )
+                aborted = policy.state_from_records(records).aborted or has_owed_mutation_abort
             except EvidenceError:
                 aborted = True
         if aborted and not resolved.get(child.name):
@@ -1094,10 +1158,12 @@ def start_run(
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     forbidden: Sequence[str] = (),
 ) -> tuple[EvidenceStore, VerifiedRegistration]:
-    """Verify QPs, check run/abort/sim preconditions, and open a pinned qualifying run."""
+    """Verify QPs, check run/abort/sim preconditions, and atomically open a pinned qualifying run."""
 
     if run_class != RUN_CLASS_QUALIFYING:
         raise QualifyRefused("bad_run_class", field="run_class")
+    if not _RUN_ID.match(run_id):
+        raise EvidenceRefused("bad_run_id")
     reg = verify_registration(
         registration_path,
         expected_sha256=expected_registration_sha256,
@@ -1113,9 +1179,11 @@ def start_run(
         raise QualifyRefused("QP_1_NOT_MET", field="params_sha256")
     if hashes.get("dataset_sha256") != reg.dataset_sha256:
         raise QualifyRefused("QP_1_NOT_MET", field="dataset_sha256")
-    if (Path(root) / run_id).exists():
+    root_path = _refuse_unsafe_root(Path(root))
+    target = root_path / run_id
+    if target.exists():
         raise QualifyRefused("run_exists", field="run_id")
-    check_no_unresolved_aborts(Path(root), reg.resolved_aborts)
+    check_no_unresolved_aborts(root_path, reg.resolved_aborts)
     if ledger_path is None or not Path(ledger_path).is_file():
         raise QualifyRefused("simulation_ledger_missing", field="ledger_path")
     check_simulation_ledger_identity(Path(ledger_path), run_id)
@@ -1128,48 +1196,69 @@ def start_run(
         SCHEDULE_PIN: reg.schedule_sha256,
     }
     session_id = f"s-{session_date:%Y%m%d}"
-    store = EvidenceStore.create(
-        root,
+    root_path.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
+    _cleanup_stale_staging_dirs(root_path, run_id)
+    staging_parent = _create_staging_parent(root_path, run_id)
+    try:
+        staged = EvidenceStore.create(
+            staging_parent,
+            run_id=run_id,
+            run_class=RUN_CLASS_QUALIFYING,
+            session_id=session_id,
+            hashes=merged_hashes,
+            holdout_dated_inputs=True,
+            cas_procedure_version=reg.cas_procedure_version,
+            clock=clock,
+            forbidden=forbidden,
+        )
+        staged.append(
+            "run_start",
+            {
+                "run_start_session": session_date.isoformat(),
+                "audit_base_seq": audit_base_seq,
+                "audit_base_sha256": audit_base_sha256,
+                "window_start": window_start.isoformat(),
+            },
+        )
+        staged.append(
+            "vm_build",
+            {
+                "commit": build_commit,
+                "orders_sha256": dict(sorted(orders_sha256.items())),
+                "digest": build_digest,
+                "mint_limits_sha256": mint_limits_sha256,
+            },
+        )
+        staged.append(
+            "qualifying_start",
+            {
+                "coverage_registration_sha256": reg.registration_sha256,
+                "cas_procedure_version": reg.cas_procedure_version,
+                "spec_sha256": reg.spec_sha256,
+                "impl_sha256": reg.impl_sha256,
+                "params_sha256": reg.params_sha256,
+                "dataset_sha256": reg.dataset_sha256,
+                "schedule_sha256": reg.schedule_sha256,
+                "schedule_version": reg.schedule_version,
+                "sizing_note": reg.sizing_note[:500],
+            },
+        )
+        _fsync_dir(staged.run_dir)
+        try:
+            os.rename(staged.run_dir, target)
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR) or target.exists():
+                raise QualifyRefused("run_exists", field="run_id") from exc
+            raise
+        _fsync_dir(root_path)
+    finally:
+        shutil.rmtree(staging_parent, ignore_errors=True)
+    store = EvidenceStore.open(
+        root_path,
         run_id=run_id,
-        run_class=RUN_CLASS_QUALIFYING,
         session_id=session_id,
-        hashes=merged_hashes,
-        holdout_dated_inputs=True,
-        cas_procedure_version=reg.cas_procedure_version,
         clock=clock,
         forbidden=forbidden,
-    )
-    store.append(
-        "run_start",
-        {
-            "run_start_session": session_date.isoformat(),
-            "audit_base_seq": audit_base_seq,
-            "audit_base_sha256": audit_base_sha256,
-            "window_start": window_start.isoformat(),
-        },
-    )
-    store.append(
-        "vm_build",
-        {
-            "commit": build_commit,
-            "orders_sha256": dict(sorted(orders_sha256.items())),
-            "digest": build_digest,
-            "mint_limits_sha256": mint_limits_sha256,
-        },
-    )
-    store.append(
-        "qualifying_start",
-        {
-            "coverage_registration_sha256": reg.registration_sha256,
-            "cas_procedure_version": reg.cas_procedure_version,
-            "spec_sha256": reg.spec_sha256,
-            "impl_sha256": reg.impl_sha256,
-            "params_sha256": reg.params_sha256,
-            "dataset_sha256": reg.dataset_sha256,
-            "schedule_sha256": reg.schedule_sha256,
-            "schedule_version": reg.schedule_version,
-            "sizing_note": reg.sizing_note[:500],
-        },
     )
     return store, reg
 

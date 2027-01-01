@@ -75,6 +75,10 @@ class WitnessSessionRow:
     index_sha256: str | None = None
     procedure_version: int | None = None
     cas_marked_none: bool = False
+    snapshot_none: bool = False
+    index_none: bool = False
+    procedure_version_none: bool = False
+    pin_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,7 +181,7 @@ def _parse_witness_rows(
         if sid:
             seqs_by_session.setdefault(sid, []).append(seq)
 
-    cas_meta: dict[str, tuple[str | None, str | None, int | None, bool]] = {}
+    cas_meta: dict[str, tuple[str | None, str | None, int | None, bool, bool, bool, bool, bool]] = {}
     lines = witness_text.splitlines()
     current_sid: str | None = None
     for line in lines:
@@ -198,33 +202,51 @@ def _parse_witness_rows(
         idx_m = re.search(r"index_sha256\s*[:=]\s*`?([0-9a-f]{64}|none)`?", line, re.IGNORECASE)
         pv_m = re.search(r"procedure_version\s*[:=]\s*`?(\d+|none)`?", line, re.IGNORECASE)
         if snap_m or idx_m or pv_m:
-            prev = cas_meta.get(current_sid, (None, None, None, False))
-            snap_val = prev[0]
-            idx_val = prev[1]
-            pv_val = prev[2]
-            none_flag = prev[3]
+            snap_val, idx_val, pv_val, none_flag, snap_none, idx_none, pv_none, conflict = cas_meta.get(
+                current_sid, (None, None, None, False, False, False, False, False)
+            )
             if snap_m:
                 raw_s = snap_m.group(1).lower()
                 if raw_s == "none":
+                    if snap_val is not None:
+                        conflict = True
+                    snap_none = True
                     none_flag = True
                 else:
+                    if snap_none or (snap_val is not None and snap_val != raw_s):
+                        conflict = True
                     snap_val = raw_s
             if idx_m:
                 raw_i = idx_m.group(1).lower()
                 if raw_i == "none":
+                    if idx_val is not None:
+                        conflict = True
+                    idx_none = True
                     none_flag = True
                 else:
+                    if idx_none or (idx_val is not None and idx_val != raw_i):
+                        conflict = True
                     idx_val = raw_i
             if pv_m:
                 raw_p = pv_m.group(1).lower()
-                if raw_p != "none":
-                    pv_val = int(raw_p)
-            cas_meta[current_sid] = (snap_val, idx_val, pv_val, none_flag)
+                if raw_p == "none":
+                    if pv_val is not None:
+                        conflict = True
+                    pv_none = True
+                    none_flag = True
+                else:
+                    parsed_p = int(raw_p)
+                    if pv_none or (pv_val is not None and pv_val != parsed_p):
+                        conflict = True
+                    pv_val = parsed_p
+            cas_meta[current_sid] = (snap_val, idx_val, pv_val, none_flag, snap_none, idx_none, pv_none, conflict)
 
     out: dict[str, WitnessSessionRow] = {}
     all_sids = set(seqs_by_session) | set(cas_meta)
     for sid in all_sids:
-        snap_val, idx_val, pv_val, none_flag = cas_meta.get(sid, (None, None, None, False))
+        snap_val, idx_val, pv_val, none_flag, snap_none, idx_none, pv_none, conflict = cas_meta.get(
+            sid, (None, None, None, False, False, False, False, False)
+        )
         out[sid] = WitnessSessionRow(
             session_id=sid,
             witness_seqs=tuple(sorted(seqs_by_session.get(sid, []))),
@@ -232,6 +254,10 @@ def _parse_witness_rows(
             index_sha256=idx_val,
             procedure_version=pv_val,
             cas_marked_none=none_flag,
+            snapshot_none=snap_none,
+            index_none=idx_none,
+            procedure_version_none=pv_none,
+            pin_conflict=conflict,
         )
     return out
 
@@ -286,6 +312,19 @@ def _icici_master_shas_and_lookup(
     return shas, stock_code
 
 
+def _has_consistent_none_tuple(witness_row: WitnessSessionRow | None) -> bool:
+    return (
+        witness_row is not None
+        and not witness_row.pin_conflict
+        and witness_row.snapshot_none
+        and witness_row.index_none
+        and witness_row.procedure_version_none
+        and witness_row.snapshot_sha256 is None
+        and witness_row.index_sha256 is None
+        and witness_row.procedure_version is None
+    )
+
+
 def _verify_session_cas(
     *,
     session_id: str,
@@ -293,6 +332,7 @@ def _verify_session_cas(
     fills: Sequence[Mapping[str, Any]],
     intents: Mapping[str, Mapping[str, Any]],
     witness_row: WitnessSessionRow | None,
+    close_seqs: Sequence[int] | set[int],
     cas_root: Path | None,
     reg: qualify.VerifiedRegistration,
     defects: list[str],
@@ -315,10 +355,17 @@ def _verify_session_cas(
     if not fills:
         return False, "no_attempts"
 
+    if witness_row is not None and witness_row.pin_conflict:
+        defects.append(f"cas_witness_pin_conflict:{session_id}")
+    if close_seqs and (witness_row is None or not (set(witness_row.witness_seqs) & set(close_seqs))):
+        defects.append(f"cas_witness_close_head_missing:{session_id}")
+
     if has_scope_unknown:
-        # Allowed when witness says `none` (or no snapshot) and no stored CAS entry disagrees.
+        # Allowed only when witness carries an explicit consistent `none` tuple and no stored CAS entry disagrees.
         if witness_row and not witness_row.cas_marked_none and witness_row.snapshot_sha256 is not None:
             defects.append(f"cas_witness_disagrees_with_scope_unknown:{session_id}")
+        if not _has_consistent_none_tuple(witness_row):
+            defects.append(f"cas_witness_incomplete_none_tuple:{session_id}")
         if cas_root is not None:
             other_shas = _all_other_cas_shas(cas_root, session_date)
             if witness_row and witness_row.snapshot_sha256 in other_shas:
@@ -335,7 +382,21 @@ def _verify_session_cas(
 
     if not resolved_fills:
         # Attempts closed INCONCLUSIVE before CAS resolution (e.g. route_unavailable / fetched_before_close).
+        if not _has_consistent_none_tuple(witness_row):
+            defects.append(f"cas_witness_incomplete_none_tuple:{session_id}")
         return False, "no_cas_resolution"
+
+    if witness_row is None:
+        defects.append(f"cas_witness_missing:{session_id}")
+    else:
+        if witness_row.cas_marked_none:
+            defects.append(f"cas_witness_none_with_resolved:{session_id}")
+        if witness_row.snapshot_sha256 is None:
+            defects.append(f"cas_witness_snapshot_missing:{session_id}")
+        if witness_row.index_sha256 is None:
+            defects.append(f"cas_witness_index_missing:{session_id}")
+        if witness_row.procedure_version is None:
+            defects.append(f"cas_witness_procedure_missing:{session_id}")
 
     if cas_root is None:
         defects.append(f"cas_root_missing:{session_id}")
@@ -383,8 +444,6 @@ def _verify_session_cas(
 
     other_shas = _all_other_cas_shas(cas_root, session_date)
     if witness_row is not None:
-        if witness_row.cas_marked_none:
-            defects.append(f"cas_witness_none_with_resolved:{session_id}")
         if witness_row.snapshot_sha256 is not None and witness_row.snapshot_sha256 != actual_raw_sha:
             defects.append(f"cas_witness_snapshot_mismatch:{session_id}")
         if witness_row.index_sha256 is not None and witness_row.index_sha256 != actual_idx_sha:
@@ -544,14 +603,97 @@ def _read_ledger_snapshot(
         conn.close()
 
 
+def _parse_optional_dec(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool) or isinstance(value, float):
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not parsed.is_finite():
+        return None
+    return parsed
+
+
+def _match_booking_fill(
+    *,
+    bid: str,
+    iid: str,
+    b_intent: Mapping[str, Any],
+    cum_qty: Decimal,
+    price: Decimal,
+    charges: Decimal,
+    prior_fills: Sequence[Mapping[str, Any]],
+    defects: list[str],
+) -> Mapping[str, Any] | None:
+    """Match a booking against its preceding, bookable k=3 ``fill_result`` (no outcome fallback)."""
+
+    bi_seq = int(b_intent.get("seq") or 0)
+    att_id = str(b_intent.get("attempt_id") or "")
+    preceding = [fr for fr in prior_fills if int(fr.get("seq") or 0) < bi_seq]
+    if not preceding:
+        defects.append(f"booking_without_preceding_fill:{bid}")
+        return None
+    if not att_id:
+        defects.append(f"booking_attempt_mismatch:{bid}")
+        return None
+    attempt_matches = [fr for fr in preceding if str(fr.get("attempt_id") or "") == att_id]
+    if not attempt_matches:
+        defects.append(f"booking_attempt_mismatch:{bid}")
+        return None
+    bookable_k3 = [fr for fr in attempt_matches if fr.get("k3_outcome") in ("FILLED", "PARTIAL")]
+    if not bookable_k3:
+        if any(fr.get("k3_outcome") is None for fr in attempt_matches):
+            defects.append(f"booking_missing_k3_outcome:{bid}")
+        else:
+            defects.append(f"booking_non_bookable_k3:{bid}")
+        return None
+    bi_sched = b_intent.get("schedule_sha256")
+    bi_scen = b_intent.get("scenario_set_sha256")
+    for fr in reversed(bookable_k3):
+        fr_qty = _parse_optional_dec(fr.get("filled_quantity"))
+        fr_price = _parse_optional_dec(fr.get("price"))
+        fr_charges = _parse_optional_dec(fr.get("charges"))
+        fr_k3_raw = fr.get("k3_filled_quantity")
+        fr_k3_qty = _parse_optional_dec(fr_k3_raw) if fr_k3_raw is not None else cum_qty
+        if (
+            fr.get("intent_id") == iid
+            and fr_qty is not None
+            and fr_price is not None
+            and fr_charges is not None
+            and fr_k3_qty is not None
+            and fr_qty == cum_qty
+            and fr_k3_qty == cum_qty
+            and fr_price == price
+            and fr_charges == charges
+            and isinstance(bi_sched, str)
+            and bool(bi_sched)
+            and fr.get("schedule_sha256") == bi_sched
+            and isinstance(bi_scen, str)
+            and bool(bi_scen)
+            and fr.get("scenario_set_sha256") == bi_scen
+        ):
+            return fr
+    defects.append(f"booking_fill_payload_mismatch:{bid}")
+    return None
+
+
 def _recompute_and_check_integrity(
     records: Sequence[Mapping[str, Any]],
     ledger: Mapping[str, Any] | None,
     defects: list[str],
-) -> tuple[Decimal | None, Decimal | None, Decimal | None, set[str], set[str]]:
+) -> tuple[
+    Decimal | None,
+    Decimal | None,
+    Decimal | None,
+    list[tuple[str, str, tuple[str, ...]]],
+    list[tuple[str, tuple[str, ...]]],
+]:
     """Fold evidence in ``seq`` order, check SL-9, terminal reservations, overfill/oversell, cross-store, and Decimal balances.
 
-    Returns ``(recomputed_cash, recomputed_reserved, recomputed_realised_pnl, filled_entries, completed_exits)``.
+    Returns ``(recomputed_cash, recomputed_reserved, recomputed_realised_pnl, verified_entry_events, verified_exit_events)``.
+    Coverage events are returned un-filtered with their ``(intent_sid, fill_sid, booking_intent_sid, booking_done_sid)``
+    so the caller filters strictly to eligible qualifying sessions after classification.
     """
 
     signals: dict[str, Mapping[str, Any]] = {
@@ -576,14 +718,9 @@ def _recompute_and_check_integrity(
     booking_done_ids: set[str] = set()
 
     positions: dict[str, list[Decimal]] = {}  # ticker -> [qty, cost]
-    opened_in_run_isins: set[str] = set()
-    closed_in_run_isins: set[str] = set()
-    filled_entry_intents: set[str] = set()
-    fill_results_by_intent: dict[str, list[Mapping[str, Any]]] = {}
-    for rec in records:
-        if rec.get("kind") == "fill_result":
-            iid = str(rec.get("intent_id") or "")
-            fill_results_by_intent.setdefault(iid, []).append(rec)
+    verified_entry_events: list[tuple[str, str, tuple[str, ...]]] = []
+    verified_exit_events: list[tuple[str, tuple[str, ...]]] = []
+    seen_fill_results_by_intent: dict[str, list[Mapping[str, Any]]] = {}
 
     net_cash_out = Decimal("0")
     reserved_cash = Decimal("0")
@@ -641,7 +778,8 @@ def _recompute_and_check_integrity(
             if len(vm_audit_seqs.get(iid, set())) > 1:
                 defects.append(f"sl9_duplicate_vm_audit:{iid}")
         elif kind == "fill_result":
-            pass
+            iid = str(record.get("intent_id") or "")
+            seen_fill_results_by_intent.setdefault(iid, []).append(record)
         elif kind == "booking_intent":
             bid = str(record.get("booking_id") or "")
             iid = str(record.get("intent_id") or "")
@@ -688,6 +826,16 @@ def _recompute_and_check_integrity(
             side = str(intent.get("side") or "").upper()
             ticker = f"NSE:CASH:{intent.get('symbol')}"
             isin = _intent_isin(intent, signals, defects)
+            matched_fill = _match_booking_fill(
+                bid=bid,
+                iid=iid,
+                b_intent=b_intent,
+                cum_qty=cum_qty,
+                price=price,
+                charges=charges,
+                prior_fills=seen_fill_results_by_intent.get(iid, ()),
+                defects=defects,
+            )
             held, held_cost = positions.get(ticker, [Decimal("0"), Decimal("0")])
             filled_now = cum_qty == admitted_qty
             if side == "BUY":
@@ -705,17 +853,14 @@ def _recompute_and_check_integrity(
                     release_amt = delta * lim
                     order_reserved_used[iid] = used + release_amt
                 reserved_cash -= release_amt
-                if str(intent.get("leg") or "") == "entry":
-                    # Only k=3 fills count toward D-01 entry coverage.
-                    frs = fill_results_by_intent.get(iid, [])
-                    k3_ok = any(
-                        fr.get("k3_outcome") in ("FILLED", "PARTIAL")
-                        or (fr.get("k3_outcome") is None and fr.get("outcome") in ("FILLED", "PARTIAL"))
-                        for fr in frs
+                if matched_fill is not None and str(intent.get("leg") or "") == "entry":
+                    sids = (
+                        str(intent.get("session_id") or ""),
+                        str(matched_fill.get("session_id") or ""),
+                        str(b_intent.get("session_id") or ""),
+                        str(record.get("session_id") or ""),
                     )
-                    if k3_ok:
-                        filled_entry_intents.add(iid)
-                        opened_in_run_isins.add(isin)
+                    verified_entry_events.append((iid, isin, sids))
             elif side == "SELL":
                 if delta > held:
                     defects.append(f"oversell:{iid}")
@@ -728,8 +873,14 @@ def _recompute_and_check_integrity(
                 realised_pnl_total += net_proceeds - cost_removed
                 net_cash_out -= net_proceeds
                 positions[ticker] = [remaining, remaining_cost]
-                if remaining == 0 and isin in opened_in_run_isins:
-                    closed_in_run_isins.add(isin)
+                if matched_fill is not None and remaining == 0:
+                    sids = (
+                        str(intent.get("session_id") or ""),
+                        str(matched_fill.get("session_id") or ""),
+                        str(b_intent.get("session_id") or ""),
+                        str(record.get("session_id") or ""),
+                    )
+                    verified_exit_events.append((isin, sids))
             else:
                 defects.append(f"unknown_side:{iid}")
             booked_cum[iid] = cum_qty
@@ -773,8 +924,13 @@ def _recompute_and_check_integrity(
             bi_qty = _dec(bi.get("cumulative_quantity"), field="booking_intent.qty", defects=defects)
             bi_price = _dec(bi.get("price"), field="booking_intent.price", defects=defects)
             bi_charges = _dec(bi.get("charges"), field="booking_intent.charges", defects=defects)
+            intent_for_bi = intents.get(str(bi.get("intent_id") or ""))
+            expected_side = str(intent_for_bi.get("side") or "").upper() if intent_for_bi else ""
+            expected_ticker = f"NSE:CASH:{intent_for_bi.get('symbol')}" if intent_for_bi else ""
             if (
                 lb["proposal_id"] != bi.get("intent_id")
+                or (intent_for_bi is not None and lb["side"] != expected_side)
+                or (intent_for_bi is not None and lb["ticker"] != expected_ticker)
                 or lb["cumulative_quantity"] != bi_qty
                 or lb["price"] != bi_price
                 or lb["charges"] != bi_charges
@@ -804,7 +960,7 @@ def _recompute_and_check_integrity(
             if latest_cash != recomputed_cash:
                 defects.append("account_snapshot_cash_mismatch")
 
-    return recomputed_cash, reserved_cash, realised_pnl_total, filled_entry_intents, closed_in_run_isins
+    return recomputed_cash, reserved_cash, realised_pnl_total, verified_entry_events, verified_exit_events
 
 
 # --- main evaluator ----------------------------------------------------------------------------------
@@ -881,7 +1037,7 @@ def evaluate_acceptance(
         ledger = None
     else:
         ledger = _read_ledger_snapshot(ledger_path, run_id, defects)
-    recomputed_cash, recomputed_reserved, recomputed_pnl, filled_entries, completed_exits = (
+    recomputed_cash, recomputed_reserved, recomputed_pnl, verified_entry_events, verified_exit_events = (
         _recompute_and_check_integrity(records, ledger, defects)
     )
 
@@ -947,7 +1103,6 @@ def evaluate_acceptance(
 
     intents_all = {str(r["intent_id"]): r for r in ordered_records if r.get("kind") == "intent" and r.get("intent_id")}
     all_inconclusive_attempts = 0
-    all_booked_k3 = len(filled_entries)
 
     for sid in session_order:
         recs = by_session[sid]
@@ -1042,6 +1197,7 @@ def evaluate_acceptance(
                 fills=fills,
                 intents=intents_all,
                 witness_row=w_row,
+                close_seqs=close_seqs,
                 cas_root=cas_root,
                 reg=reg,
                 defects=defects,
@@ -1103,6 +1259,24 @@ def evaluate_acceptance(
                 cas_note=cas_note,
             )
         )
+
+    qualifying_set = set(qualifying_sessions)
+    filled_entries = {
+        iid
+        for iid, _isin, sids in verified_entry_events
+        if all(s in qualifying_set for s in sids)
+    }
+    opened_in_qualifying_isins = {
+        isin
+        for _iid, isin, sids in verified_entry_events
+        if all(s in qualifying_set for s in sids)
+    }
+    completed_exits = {
+        isin
+        for isin, sids in verified_exit_events
+        if isin in opened_in_qualifying_isins and all(s in qualifying_set for s in sids)
+    }
+    all_booked_k3 = len(filled_entries)
 
     attempted_sessions = len(qualifying_sessions) + len(cas_incomplete_sessions)
     if attempted_sessions >= D15_WATCHDOG_ATTEMPTED_SESSIONS and all_booked_k3 == 0 and all_inconclusive_attempts > 0:

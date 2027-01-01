@@ -608,3 +608,175 @@ def test_qp2b_commit_procedure_log_revoked_or_missing_refuses(tmp_path):
     with pytest.raises(QualifyRefused) as caught:
         verify_registration(path, **custom)
     assert caught.value.code == "QP_2B_NOT_MET" and caught.value.field == "procedure_log_at_commit"
+
+
+def test_earlier_mutation_check_with_abort_text_blocks_start_run(tmp_path):
+    """terra-r1-1: crash leaving mutation_check.abort_text without abort record blocks next run."""
+    from shadow_india.qualify import check_no_unresolved_aborts
+
+    path = write_registration(tmp_path)
+    ledger = make_ledger(tmp_path)
+    ev_root = tmp_path / "evidence"
+    prior = EvidenceStore.create(
+        ev_root,
+        run_id="crashedrun",
+        run_class="qualifying",
+        session_id="s-20261101",
+        hashes={"params_sha256": "a" * 64},
+    )
+    prior.append(
+        "mutation_check",
+        {"qualifying": False, "abort_text": "vm challenge observed before crash"},
+    )
+    with pytest.raises(QualifyRefused) as caught:
+        start_run(
+            ev_root,
+            run_id=RUN,
+            session_date=SESSION,
+            registration_path=path,
+            hashes=hashes_for(path),
+            window_start=date(2026, 4, 1),
+            build_commit="d" * 40,
+            orders_sha256={"intent.py": "e" * 64},
+            build_digest="f" * 64,
+            mint_limits_sha256="1" * 64,
+            ledger_path=ledger,
+            clock=lambda: FIXED,
+            **checkers(),
+        )
+    assert caught.value.code == "earlier_unresolved_abort"
+    assert caught.value.field == "crashedrun"
+    # Explicit operator resolution entry allows clearing it.
+    check_no_unresolved_aborts(ev_root, {"crashedrun": "operator verified and resolved"})
+
+
+def test_qp2_empty_pre_close_with_complete_post_close_refuses(tmp_path):
+    """terra-r1-5: pre-close and post-close sections are validated separately."""
+    cases = {
+        "empty_pre": (
+            "# pre-close\n\n"
+            "## post-close\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "pre_close",
+        ),
+        "pre_no_calls": (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "## post-close\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "pre_close",
+        ),
+        "pre_no_result": (
+            "# pre-close\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n"
+            "RESULT PASS\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "pre_close",
+        ),
+        "post_no_result": (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n"
+            "answer S-2 daily sha256 verified rows 12 ratio 1.00 class cas procedure_version 1 u24_status verified\n",
+            "post_close",
+        ),
+        "post_no_calls": (
+            "# pre-close\n"
+            "RESULT PASS\n"
+            "answer S-1 intraday sha256 verified rows 20 ratio 1.00 class non_cas procedure_version 1 u24_status verified\n"
+            "## post-close\n"
+            "RESULT PASS\n",
+            "post_close",
+        ),
+    }
+    for name, (content, expected_field) in cases.items():
+        path = write_registration(tmp_path / name, probe=content)
+        with pytest.raises(QualifyRefused) as caught:
+            verify(path)
+        assert caught.value.code == "QP_2_NOT_MET", name
+        assert caught.value.field == expected_field, name
+
+
+def test_start_run_partial_init_crash_leaves_no_wedged_dir_and_retries_cleanly(tmp_path, monkeypatch):
+    """terra-r1-6: atomic staging avoids wedging run_id after mid-init crash and cleans stale staging dirs."""
+    path = write_registration(tmp_path)
+    ledger = make_ledger(tmp_path)
+    ev_root = tmp_path / "evidence"
+
+    real_append = EvidenceStore.append
+
+    def crash_on_vm_build(self, kind, payload):
+        if kind == "vm_build":
+            raise RuntimeError("simulated mid-init crash")
+        return real_append(self, kind, payload)
+
+    monkeypatch.setattr(EvidenceStore, "append", crash_on_vm_build)
+    with pytest.raises(RuntimeError, match="simulated mid-init crash"):
+        start_run(
+            ev_root,
+            run_id=RUN,
+            session_date=SESSION,
+            registration_path=path,
+            hashes=hashes_for(path),
+            window_start=date(2026, 4, 1),
+            build_commit="d" * 40,
+            orders_sha256={"intent.py": "e" * 64},
+            build_digest="f" * 64,
+            mint_limits_sha256="1" * 64,
+            ledger_path=ledger,
+            clock=lambda: FIXED,
+            **checkers(),
+        )
+    assert not (ev_root / RUN).exists()
+    assert list(ev_root.glob(".staging-*")) == []
+
+    # Simulate a leftover staging dir from a hard kill (dead PID) before retrying.
+    stale = ev_root / f".staging-{RUN}-99999999-0"
+    stale.mkdir(parents=True, mode=0o700)
+    (stale / "partial").write_text("incomplete", encoding="utf-8")
+
+    monkeypatch.setattr(EvidenceStore, "append", real_append)
+    store, _verified = start_run(
+        ev_root,
+        run_id=RUN,
+        session_date=SESSION,
+        registration_path=path,
+        hashes=hashes_for(path),
+        window_start=date(2026, 4, 1),
+        build_commit="d" * 40,
+        orders_sha256={"intent.py": "e" * 64},
+        build_digest="f" * 64,
+        mint_limits_sha256="1" * 64,
+        ledger_path=ledger,
+        clock=lambda: FIXED,
+        **checkers(),
+    )
+    assert [row["kind"] for row in store.records()] == ["run_start", "vm_build", "qualifying_start"]
+    assert not stale.exists()
+    assert list(ev_root.glob(".staging-*")) == []
+
+    # Already-committed run still refuses without clobbering.
+    with pytest.raises(QualifyRefused) as caught:
+        start_run(
+            ev_root,
+            run_id=RUN,
+            session_date=SESSION,
+            registration_path=path,
+            hashes=hashes_for(path),
+            window_start=date(2026, 4, 1),
+            build_commit="d" * 40,
+            orders_sha256={"intent.py": "e" * 64},
+            build_digest="f" * 64,
+            mint_limits_sha256="1" * 64,
+            ledger_path=ledger,
+            clock=lambda: FIXED,
+            **checkers(),
+        )
+    assert caught.value.code == "run_exists"
+    assert [row["kind"] for row in EvidenceStore.open(ev_root, run_id=RUN, session_id=f"s-{SESSION:%Y%m%d}").records()] == [
+        "run_start", "vm_build", "qualifying_start"
+    ]
