@@ -1036,6 +1036,47 @@ def test_build_order_service_uses_synthetic_future_year_coverage_for_account_sna
     assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
 
 
+def test_build_order_service_applies_an_injected_calendar_to_every_consumer(tmp_path, metadata):
+    """An injected non-default calendar must reach BreezeAccount, RuleGuard and OrderPipeline together.
+
+    Wednesday 2026-10-21 is open on the packaged table. Listing it as a holiday, and
+    listing Sunday 2026-10-18 as a special session, must put that same calendar on
+    BreezeAccount, RuleGuard and OrderPipeline, and close the mint. An empty injected
+    holiday set still refuses the account read (fail closed). Production
+    settings.holidays=None is left as a re-read of the packaged table.
+    """
+    holidays = frozenset({date(2026, 1, 26), date(2026, 10, 21)})
+    special = frozenset({date(2026, 10, 18)})
+    stack = OrderStack(tmp_path, metadata, holidays=holidays, special_sessions=special)
+    pipeline = stack.service.pipeline
+    assert pipeline is not None
+    guard = pipeline._guard
+    account = guard._account
+    assert account._holidays == holidays and account._special_sessions == special
+    assert guard._holidays == holidays and guard._special_sessions == special
+    assert guard._session_holidays == holidays and guard._session_special_sessions == special
+    assert pipeline._session_holidays == holidays and pipeline._session_special_sessions == special
+
+    stack.clock.now = datetime(2026, 10, 21, 4, 30, tzinfo=timezone.utc)  # Wednesday 10:00 IST
+    for row in stack.transport.quote_book.values():
+        row["ltt"] = "21-Oct-2026 09:59:30"
+    token = stack.login()
+    before = len(stack.transport.requests)
+    assert code_of(stack.mint(token)) == (423, "ORDERS_BLOCKED", "session_closed")
+    new_paths = [urlsplit(u).path for _m, u, _h, _b in stack.transport.requests[before:]]
+    assert any(p.endswith("/dematholdings") for p in new_paths)
+    assert stack.transport.order_endpoint_non_get() == []
+    assert stack.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+    uncovered = tmp_path / "uncovered"
+    uncovered.mkdir()
+    closed = OrderStack(uncovered, metadata, holidays=frozenset(), special_sessions=frozenset())
+    closed_token = closed.login()
+    assert code_of(closed.mint(closed_token)) == (503, "ORDERS_UNAVAILABLE", "account_read_failed")
+    assert closed.transport.order_endpoint_non_get() == []
+    assert closed.transport.non_get() == [] and set(metadata.methods) <= {"GET"}
+
+
 def test_an_injected_holiday_closes_a_day_the_packaged_table_leaves_open(tmp_path, metadata):
     """Wednesday 2026-10-21 10:00 IST is a normal session in the packaged table.
 
