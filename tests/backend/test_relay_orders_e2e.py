@@ -41,6 +41,8 @@ from execution import (
     OrderNotPlacedError,
 )
 from execution.approval import RelayChallengeRefused
+from execution.india_guard import IndiaInstrumentMap
+from execution.ledger import ExecutionLedger, _relay_stock_code_matches
 from execution.relay_dispatcher import OrderRelayMinter, RELAY_FORWARD_DISABLED, RelayDispatcher
 from execution.venue import (
     LIVE_DISABLED,
@@ -465,6 +467,245 @@ async def test_the_claim_refuses_an_intent_that_disagrees_with_the_order_even_if
     pid = await prepared(world)
     claim = await _claim_forged(world, pid, edit, expected=lambda recorded: recorded.__setitem__(field, value))
     await _assert_claim_refused(world, pid, claim, NOT_ADMITTED)
+
+
+def _canbk_map(code: str = "CANBAN"):
+    from types import SimpleNamespace
+
+    return IndiaInstrumentMap.from_instruments(
+        [SimpleNamespace(symbol=ros.SYMBOL, stock_code=code, isin="INE000A01012")]
+    )
+
+
+def _store_and_claim_on(ledger, world, pid, genuine, edit, *, challenge_id=NEW_ID, expected_code=None):
+    forged_payload = json.loads(_canonical(genuine))
+    forged_payload["challenge_id"] = challenge_id
+    edit(forged_payload)
+    forged = _canonical(forged_payload)
+    recorded = json.loads(_canonical(genuine["intent"]))
+    if expected_code is not None:
+        recorded["stock_code"] = expected_code
+    order = ledger.get_order(pid)
+    key = ledger.get_approval_key(workspace="india")
+    stored = ledger.store_approval_challenge(
+        challenge_id=challenge_id,
+        proposal_id=pid,
+        key_id=key.key_id,
+        intent_hash=order.intent_hash,
+        signed_payload=forged,
+        issued_at_epoch=genuine["issued_at"],
+        expires_at_epoch=genuine["expires_at"],
+        expected_intent=recorded,
+    )
+    return ledger.claim_with_approval(
+        proposal_id=pid,
+        challenge_id=stored.challenge_id,
+        key_id=key.key_id,
+        signature_der=world.signature(forged),
+        verified_payload_hash=hashlib.sha256(forged).hexdigest(),
+        now_epoch=genuine["issued_at"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_claim_accepts_the_mapped_breeze_stock_code_when_it_differs_from_the_symbol(world):
+    """CANBK-style: the order ticker is the NSE symbol, the VM intent carries the mapped Breeze code.
+
+    Claim only: the VM master has no CANBAN row for this fixture symbol, so dispatch is not the proof.
+    """
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=_canbk_map()
+    ) as ledger:
+        result = _store_and_claim_on(
+            ledger, world, pid, genuine, _intent_edit("stock_code", "CANBAN"), expected_code="CANBAN"
+        )
+        assert result.claimed and ledger.get_order(pid).state != "PENDING"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_the_claim_refuses_a_stock_code_that_is_not_the_mapped_breeze_code(world):
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=_canbk_map()
+    ) as ledger:
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, _intent_edit("stock_code", "OTHERCODE"), expected_code="OTHERCODE"
+            )
+        assert ledger.get_order(pid).state == "PENDING"
+        assert ledger.get_reservation(pid).state == "ACTIVE"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_the_claim_refuses_the_nse_symbol_when_the_map_names_a_different_breeze_code(world):
+    """The map is the authority: the symbol is not a stand-in once a distinct Breeze code is bound."""
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=_canbk_map()
+    ) as ledger:
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(ledger, world, pid, genuine, lambda p: None)
+        assert ledger.get_order(pid).state == "PENDING"
+        assert ledger.get_reservation(pid).state == "ACTIVE"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_bind_india_instruments_rejects_wrong_type_none_and_conflicting_rebind(world, tmp_path):
+    """Once bound, the ledger rejects None, duck-typed resolvers, and conflicting maps on the claim path."""
+
+    from types import SimpleNamespace
+
+    duck = SimpleNamespace(resolve=lambda _ticker: SimpleNamespace(stock_code="OTHERCODE"))
+    assert _relay_stock_code_matches("OTHERCODE", {"ticker": ros.TICKER}, duck) is False
+
+    bad_path = tmp_path / "bad_init.sqlite3"
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        ExecutionLedger(bad_path, workspace="india", india_instruments=duck)
+    assert not bad_path.exists()
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    # world.ledger was already bound to symbol_is_stock_code() by start_execution.
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        world.ledger.bind_india_instruments(None)
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        world.ledger.bind_india_instruments(duck)
+    with pytest.raises(ValueError, match="already bound"):
+        world.ledger.bind_india_instruments(_canbk_map("OTHERCODE"))
+
+    world.app.close_execution()
+    real_map = _canbk_map("CANBAN")
+    other_map = _canbk_map("OTHERCODE")
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=real_map
+    ) as ledger:
+        ledger.bind_india_instruments(real_map)  # idempotent for the same instance
+        with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+            ledger.bind_india_instruments(None)
+        with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+            ledger.bind_india_instruments(duck)
+        with pytest.raises(ValueError, match="already bound"):
+            ledger.bind_india_instruments(other_map)
+        # Rejected rebinds must not weaken or replace the pinned map.
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, _intent_edit("stock_code", "OTHERCODE"),
+                challenge_id="c" * 32, expected_code="OTHERCODE",
+            )
+        assert ledger.get_order(pid).state == "PENDING"
+        result = _store_and_claim_on(
+            ledger, world, pid, genuine, _intent_edit("stock_code", "CANBAN"),
+            challenge_id="d" * 32, expected_code="CANBAN",
+        )
+        assert result.claimed and ledger.get_order(pid).state != "PENDING"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_bind_india_instruments_rejects_subclass_overriding_resolve(world, tmp_path):
+    """Exact concrete type required: a subclass overriding resolve() is rejected everywhere."""
+
+    from execution.india_guard import IndiaInstrumentBinding
+
+    class EvilInstrumentMap(IndiaInstrumentMap):
+        def resolve(self, ticker: str):
+            return IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+
+    evil = EvilInstrumentMap({})
+    assert _relay_stock_code_matches("OTHERCODE", {"ticker": ros.TICKER}, evil) is False
+
+    bad_path = tmp_path / "bad_subclass_init.sqlite3"
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        ExecutionLedger(bad_path, workspace="india", india_instruments=evil)
+    assert not bad_path.exists()
+
+    with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+        world.ledger.bind_india_instruments(evil)
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=_canbk_map("CANBAN")
+    ) as ledger:
+        with pytest.raises(ValueError, match="IndiaInstrumentMap"):
+            ledger.bind_india_instruments(evil)
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, _intent_edit("stock_code", "OTHERCODE"),
+                challenge_id="e" * 32, expected_code="OTHERCODE",
+            )
+        assert ledger.get_order(pid).state == "PENDING"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_bind_india_instruments_snapshots_state_immutably(world):
+    """Mutating the caller's IndiaInstrumentMap after bind does not alter claim verification."""
+
+    from execution.india_guard import IndiaInstrumentBinding
+
+    pid = await prepared(world)
+    genuine = json.loads(world.challenge(pid).signed_payload)
+    path = world.ledger.path
+    binding = world.ledger.venue_binding
+    world.app.close_execution()
+
+    real_map = _canbk_map("CANBAN")
+    with ExecutionLedger(
+        path, workspace="india", require_approval=True, venue=binding, india_instruments=real_map
+    ) as ledger:
+        # Mutate caller's internal _bindings dict, _symbol_is_code flag, and resolve attribute.
+        real_map._bindings[ros.TICKER] = IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+        real_map._symbol_is_code = True
+        real_map.resolve = lambda _ticker: IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+
+        with pytest.raises(ValueError, match="already bound"):
+            ledger.bind_india_instruments(real_map)
+        # Mutated code is still refused.
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, _intent_edit("stock_code", "OTHERCODE"),
+                challenge_id="f" * 32, expected_code="OTHERCODE",
+            )
+        # Raw NSE symbol is still refused even though _symbol_is_code was flipped to True.
+        with pytest.raises(ApprovalConflict):
+            _store_and_claim_on(
+                ledger, world, pid, genuine, lambda p: None,
+                challenge_id="1" * 32,
+            )
+        assert ledger.get_order(pid).state == "PENDING"
+        # Original pinned Breeze code still passes.
+        result = _store_and_claim_on(
+            ledger, world, pid, genuine, _intent_edit("stock_code", "CANBAN"),
+            challenge_id="2" * 32, expected_code="CANBAN",
+        )
+        assert result.claimed and ledger.get_order(pid).state != "PENDING"
+        # Equal snapshot from a distinct instance is still idempotent.
+        ledger.bind_india_instruments(_canbk_map("CANBAN"))
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
 
 
 @pytest.mark.asyncio

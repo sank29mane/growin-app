@@ -437,11 +437,15 @@ def _replay_command(
     if session_id not in decide_days:  # refused before the store is opened: the open-run day and operator days are not replayed
         _print(out, {"refused": vm_replay.NOT_DECIDE_DAY})
         return EXIT_REFUSED
+    replay_ids = decide_days if args.all_sessions else (session_id,)
+    # A config refusal with nothing owed must not open the store: open takes the writer lock and may archive a torn tail.
+    limits = None if vm_replay.completion_owed(records, replay_ids) else _replay_limits(args.private_dir)
     store = EvidenceStore.open(args.root, run_id=args.run_id, session_id=session_id, forbidden=literals)
     sink = EvidenceReplaySink(store)
     # Stored FAILs are finished from the evidence alone, before the private config can refuse (Terra #646 r4).
-    vm_replay.complete_stored(store.records(), decide_days if args.all_sessions else (session_id,), sink)
-    limits = _replay_limits(args.private_dir)
+    vm_replay.complete_stored(store.records(), replay_ids, sink)
+    if limits is None:
+        limits = _replay_limits(args.private_dir)
     manifest_hashes = dict(store.manifest.hashes)
     vm_source = Path(args.vm_source)
     if not args.all_sessions:

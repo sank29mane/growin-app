@@ -5,6 +5,7 @@ Shared application state and models to avoid circular imports.
 import hashlib
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional
 import sqlite3
 import uuid
@@ -43,7 +44,13 @@ from execution.venue import (
     spec_for,
 )
 from execution.approval import ApprovalService
-from execution.india_guard import IndiaAdmissionGuard, IndiaInstrumentMap, IndiaQuoteEvidence
+from execution.india_guard import (
+    IndiaAdmissionGuard,
+    IndiaInstrumentBinding,
+    IndiaInstrumentMap,
+    IndiaQuoteEvidence,
+)
+from execution.ledger import _snapshot_india_instruments
 from private_config import PrivateConfigError, load_workspace_config
 from risk_india.drawdown import MarkMissing, SessionResult, pending_batches
 from risk_india.rules import IST, RiskConfigError
@@ -221,6 +228,7 @@ class AppState:
         dispatcher_factories: Optional[DispatcherFactoryMap] = None,
         allow_test_price_sources: bool = False,
         india_clock: Optional[Callable[[], datetime]] = None,
+        india_instruments: Optional[IndiaInstrumentMap] = None,
     ) -> bool:
         """Acquire local execution authority and install the venue's dispatcher.
 
@@ -238,6 +246,14 @@ class AppState:
         India (Phase 63-04, P-15) also needs a valid ``private/india/execution.json``
         (collar and slippage cap), and installs the Mac's India limits on admission.
         ``india_clock`` is a test seam for that guard's IST-aware clock.
+        ``india_instruments`` injects a real NSE-to-Breeze map when the caller has one. The
+        app-hosted path has no instrument registry: ``IndiaInstrument`` carries only the NSE
+        symbol, and ``OrderRelayMinter`` still sends that symbol as the stock code. Without an
+        injected map this path uses ``IndiaInstrumentMap.symbol_is_stock_code()`` as an
+        unverified compatibility default (NOT an authoritative binding: ``isin`` is ``None``,
+        so if a raw NSE symbol resolves at Breeze to a different instrument, quote and VM
+        identity can agree while naming the wrong instrument). Wiring an authoritative registry
+        into production start-up is Phase 65 work.
         """
         self.close_execution()
         ledger = None
@@ -297,11 +313,29 @@ class AppState:
             relay_quotes = None
             if ws is Workspace.INDIA:
                 clock_args = {} if india_clock is None else {"clock": india_clock}
-                # The app-hosted relay path reads the quote by ``symbol`` and ``OrderRelayMinter`` sends the
-                # symbol as the stock code, so for it (and only it) the symbol is the code. The shadow
-                # runtime passes its own instrument list instead.
+                # Unverified compatibility default (NOT an authoritative binding): the app-hosted
+                # relay path reads the quote by ``symbol`` and ``OrderRelayMinter`` sends the
+                # symbol as the stock code. ``isin`` is ``None``, so this cannot rule out raw-symbol
+                # collisions where a symbol resolves at Breeze to a different instrument. There is no
+                # registry on this path yet (market-data ``IndiaInstrument`` has no Breeze code or
+                # ISIN); Phase 65 owns wiring an authoritative instrument registry into start_execution.
+                instruments = (
+                    india_instruments
+                    if india_instruments is not None
+                    else IndiaInstrumentMap.symbol_is_stock_code()
+                )
+                snapshot = _snapshot_india_instruments(instruments)
+                pinned = IndiaInstrumentMap(
+                    {
+                        ticker: IndiaInstrumentBinding(stock_code, isin)
+                        for ticker, (stock_code, isin) in snapshot.bindings.items()
+                    },
+                    symbol_is_code=snapshot.symbol_is_code,
+                )
+                pinned._bindings = MappingProxyType(pinned._bindings)
+                ledger.bind_india_instruments(pinned)
                 india_guard = IndiaAdmissionGuard.from_config(
-                    config, ledger, instruments=IndiaInstrumentMap.symbol_is_stock_code(), **clock_args
+                    config, ledger, instruments=pinned, **clock_args
                 )
                 if is_shadow_binding(binding):
                     # The relay ledger holds the same two caps the India limits file names, in

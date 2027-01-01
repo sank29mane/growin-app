@@ -899,8 +899,87 @@ def _relay_intent_is_expected(
         return False
 
 
+@dataclass(frozen=True)
+class _IndiaInstrumentsSnapshot:
+    """Immutable snapshot of a concrete ``IndiaInstrumentMap`` captured at bind time."""
+
+    bindings: Mapping[str, tuple[str, Optional[str]]]
+    symbol_is_code: bool
+    ticker_prefix: str
+
+    def resolve_stock_code(self, ticker: str) -> Optional[str]:
+        found = self.bindings.get(ticker)
+        if found is not None:
+            return found[0]
+        if (
+            self.symbol_is_code
+            and ticker.startswith(self.ticker_prefix)
+            and len(ticker) > len(self.ticker_prefix)
+        ):
+            return ticker[len(self.ticker_prefix) :]
+        return None
+
+
+def _snapshot_india_instruments(instruments: Any) -> _IndiaInstrumentsSnapshot:
+    """Validate an exact ``IndiaInstrumentMap`` and copy its resolution state immutably."""
+
+    from .india_guard import IndiaInstrumentBinding, IndiaInstrumentMap, _TICKER_PREFIX
+
+    if type(instruments) is not IndiaInstrumentMap:
+        raise ValueError("india instruments must be an IndiaInstrumentMap")
+    raw_bindings = instruments._bindings
+    raw_symbol_is_code = instruments._symbol_is_code
+    if not isinstance(raw_bindings, Mapping):
+        raise ValueError("india instruments bindings must be a mapping")
+    if type(raw_symbol_is_code) is not bool:
+        raise ValueError("india instruments symbol_is_code must be a bool")
+    copied: dict[str, tuple[str, Optional[str]]] = {}
+    for ticker, binding in raw_bindings.items():
+        if type(ticker) is not str or not ticker:
+            raise ValueError("india instruments ticker must be a non-empty string")
+        if type(binding) is not IndiaInstrumentBinding:
+            raise ValueError("india instruments entries must be IndiaInstrumentBinding")
+        if type(binding.stock_code) is not str or not binding.stock_code:
+            raise ValueError("india instruments stock_code must be a non-empty string")
+        if binding.isin is not None and (type(binding.isin) is not str or not binding.isin):
+            raise ValueError("india instruments isin must be a non-empty string or None")
+        copied[ticker] = (binding.stock_code, binding.isin)
+    return _IndiaInstrumentsSnapshot(
+        bindings=MappingProxyType(copied),
+        symbol_is_code=raw_symbol_is_code,
+        ticker_prefix=_TICKER_PREFIX,
+    )
+
+
+def _relay_stock_code_matches(embedded_code: Any, intent: Mapping[str, Any], instruments: Any) -> bool:
+    """True when the VM intent's Breeze ``stock_code`` is the code of the admitted order.
+
+    With no instrument map the app-hosted path still keys both sides by the NSE symbol, so the
+    code must equal that symbol. With a map (or its immutable bind-time snapshot) the code must
+    be the mapped Breeze code for the order's ticker (CANBK -> CANBAN). Subclasses, duck-typed
+    objects, unmapped tickers, missing codes, or any other string are a mismatch: the check
+    never widens to an arbitrary code.
+    """
+
+    if not isinstance(embedded_code, str) or not embedded_code:
+        return False
+    ticker = str(intent.get("ticker", ""))
+    symbol = ticker.rsplit(":", 1)[-1]
+    if instruments is None:
+        return embedded_code == symbol
+    if type(instruments) is _IndiaInstrumentsSnapshot:
+        snapshot = instruments
+    else:
+        try:
+            snapshot = _snapshot_india_instruments(instruments)
+        except ValueError:
+            return False
+    mapped = snapshot.resolve_stock_code(ticker)
+    return isinstance(mapped, str) and bool(mapped) and embedded_code == mapped
+
+
 def _relay_intent_matches(
-    embedded: Any, intent: Mapping[str, Any], proposal_id: str, admission: Any
+    embedded: Any, intent: Mapping[str, Any], proposal_id: str, admission: Any, instruments: Any = None
 ) -> bool:
     """True when the VM-minted intent is the order the Mac admitted, field by field.
 
@@ -915,7 +994,6 @@ def _relay_intent_matches(
         limit = Decimal(str(embedded.get("limit_price")))
         stored_limit = Decimal(str(intent.get("limit_price")))
         quantity = embedded.get("quantity")
-        symbol = str(intent.get("ticker", "")).rsplit(":", 1)[-1]
         return (
             embedded.get("proposal_id") == proposal_id
             and embedded.get("workspace") == "india"
@@ -926,7 +1004,7 @@ def _relay_intent_matches(
             and embedded.get("order_type") == "limit"
             and embedded.get("validity") == "day"
             and str(embedded.get("side", "")).upper() == str(intent.get("side")).upper()
-            and embedded.get("stock_code") == symbol
+            and _relay_stock_code_matches(embedded.get("stock_code"), intent, instruments)
             and isinstance(quantity, int)
             and not isinstance(quantity, bool)
             and Decimal(quantity) == Decimal(str(admission["final_quantity"]))
@@ -1701,6 +1779,7 @@ class ExecutionLedger:
         require_approval: bool = False,
         venue: Optional[VenueBinding] = None,
         simulation: Optional[SimulationInit] = None,
+        india_instruments: Any = None,
     ) -> None:
         if not 1 <= busy_timeout_ms <= 60_000:
             raise ValueError("busy_timeout_ms must be between 1 and 60000")
@@ -1725,6 +1804,9 @@ class ExecutionLedger:
         # reopened by passing the binding it was created with.
         self.venue_binding: Optional[VenueBinding] = venue
         self.require_approval = require_approval
+        self._india_instruments_snapshot: Optional[_IndiaInstrumentsSnapshot] = None
+        if india_instruments is not None:
+            self.bind_india_instruments(india_instruments)
         if path is not None:
             self.path = Path(path)
         elif venue is not None:
@@ -1794,6 +1876,21 @@ class ExecutionLedger:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+    def bind_india_instruments(self, instruments: Any) -> None:
+        """Pin an immutable snapshot of the Breeze-code map the Touch ID claim checks.
+
+        Requires the exact concrete ``IndiaInstrumentMap`` (subclasses are rejected) and copies
+        its resolution state immutably at bind time so later mutations of the caller's map
+        cannot alter claim verification. Rebinding is idempotent only for an equal snapshot;
+        rebinding to ``None``, a subclass, a duck-typed object, or a different map raises
+        ``ValueError``.
+        """
+
+        snapshot = _snapshot_india_instruments(instruments)
+        if self._india_instruments_snapshot is not None and self._india_instruments_snapshot != snapshot:
+            raise ValueError("india instruments are already bound to a different map")
+        self._india_instruments_snapshot = snapshot
 
     def require_workspace(self, workspace: object) -> Workspace:
         """Return the coerced workspace when it equals the pin, else raise."""
@@ -4136,7 +4233,11 @@ class ExecutionLedger:
                 ):
                     raise ApprovalConflict("relay order intent is not the intent the Mac expected")
                 if not _relay_intent_matches(
-                    signed_payload.get("intent"), intent, proposal_id, admission
+                    signed_payload.get("intent"),
+                    intent,
+                    proposal_id,
+                    admission,
+                    self._india_instruments_snapshot,
                 ):
                     raise ApprovalConflict("relay order intent does not match the admitted order")
             elif (

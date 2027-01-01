@@ -13,16 +13,17 @@ import hashlib
 import json
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 import india_limits_support as ils
 from app_context import AppState
+from execution.india_guard import IndiaInstrumentBinding, IndiaInstrumentMap
 from execution.service import _json_safe
 from regime_testkit import bound_admit, gated
 from execution import AdmissionDecision, ExecutionLedger, ExecutionService
-from execution.ledger import canonical_json
+from execution.ledger import _relay_stock_code_matches, canonical_json
 from market_data import IndiaInstrument, TopOfBook
 from risk_india import rules
 from risk_india.drawdown import SessionResult
@@ -199,6 +200,158 @@ def test_start_execution_installs_the_guard_only_for_india(tmp_path, private_con
     finally:
         india.close_execution()
         uk.close_execution()
+
+
+def test_start_execution_keeps_the_symbol_is_code_map_when_no_registry_is_injected(tmp_path):
+    """The app-hosted path has no instrument registry. Default start must keep the existing symbol-is-code map."""
+
+    private = ils.india_private_dir(tmp_path)
+    app = AppState()
+    try:
+        assert app.start_execution(tmp_path / "india.sqlite3", workspace="india", private_dir=private, india_clock=lambda: ils.NOW)
+        guard = app.execution_service.india_guard
+        assert guard is not None
+        binding = guard._instruments.resolve("NSE:CASH:CANBK")
+        assert binding is not None and binding.stock_code == "CANBK" and binding.isin is None
+        snapshot = app._execution_ledger._india_instruments_snapshot
+        assert snapshot is not None
+        assert snapshot.symbol_is_code is True
+        assert snapshot.resolve_stock_code("NSE:CASH:CANBK") == "CANBK"
+    finally:
+        app.close_execution()
+
+
+def test_start_execution_uses_an_injected_real_map_for_a_canbk_style_name(tmp_path):
+    private = ils.india_private_dir(tmp_path)
+    mapped = IndiaInstrumentMap.from_instruments(
+        [type("I", (), {"symbol": "CANBK", "stock_code": "CANBAN", "isin": "INE476A01022"})()]
+    )
+    app = AppState()
+    try:
+        assert app.start_execution(
+            tmp_path / "india.sqlite3", workspace="india", private_dir=private,
+            india_clock=lambda: ils.NOW, india_instruments=mapped,
+        )
+        guard = app.execution_service.india_guard
+        assert guard is not None
+        binding = guard._instruments.resolve("NSE:CASH:CANBK")
+        assert binding is not None and binding.stock_code == "CANBAN" and binding.isin == "INE476A01022"
+        snapshot = app._execution_ledger._india_instruments_snapshot
+        assert snapshot is not None
+        assert snapshot.symbol_is_code is False
+        assert snapshot.bindings == {"NSE:CASH:CANBK": ("CANBAN", "INE476A01022")}
+    finally:
+        app.close_execution()
+
+
+@pytest.mark.asyncio
+async def test_start_execution_pins_one_immutable_instrument_map_for_guard_and_ledger(tmp_path):
+    """Mutating the caller's map or resolve() after startup must not drift guard or ledger."""
+
+    private = ils.india_private_dir(tmp_path)
+    caller_map = IndiaInstrumentMap.from_instruments(
+        [SimpleNamespace(symbol="CANBK", stock_code="CANBAN", isin="INE476A01022")]
+    )
+    app = AppState()
+    try:
+        assert app.start_execution(
+            tmp_path / "india.sqlite3",
+            workspace="india",
+            private_dir=private,
+            india_clock=lambda: ils.NOW,
+            india_instruments=caller_map,
+        )
+        guard = app.execution_service.india_guard
+        ledger = app._execution_ledger
+        assert guard is not None and ledger is not None
+
+        # Mutate the caller-owned map's dict, flag, and resolve attribute after startup.
+        caller_map._bindings["NSE:CASH:CANBK"] = IndiaInstrumentBinding(
+            "OTHERCODE", "INE000A01012"
+        )
+        caller_map._symbol_is_code = True
+        caller_map.resolve = lambda _ticker: IndiaInstrumentBinding(
+            "OTHERCODE", "INE000A01012"
+        )
+
+        # Admission guard still resolves strictly to the pinned CANBAN binding.
+        from datetime import timezone
+
+        canbk = IndiaInstrument(symbol="CANBK")
+        now = datetime.now(timezone.utc)
+        canbk_events = tuple(
+            TopOfBook(
+                instrument=canbk,
+                source="local-replay",
+                bid="99",
+                ask="101",
+                observed_at=now,
+                received_at=now,
+                sequence=sequence,
+            )
+            for sequence in range(1, 4)
+        )
+        await app.start_market_data_replay((canbk,), canbk_events)
+        ledger.configure_paper_budget("paper", "INR", "100000", workspace="india")
+
+        def admit(proposal_id: str, *, stock_code: str, isin: str):
+            proposal = ils.make_intent(
+                proposal_id, ticker="NSE:CASH:CANBK", limit_price="100.00"
+            ).model_dump(mode="json")
+            return app.admit_india_paper_proposal(
+                proposal,
+                instrument=canbk,
+                portfolio_state={"equity": 1000.0, "peak_equity": 1000.0},
+                quote=ils.make_evidence(stock_code=stock_code, isin=isin),
+            )
+
+        mutated = admit("mutated-code", stock_code="OTHERCODE", isin="INE000A01012")
+        assert mutated.decision is AdmissionDecision.DENIED
+        pinned = admit("pinned-code", stock_code="CANBAN", isin="INE476A01022")
+        assert pinned.decision is AdmissionDecision.ADMITTED
+
+        # Ledger claim check still resolves strictly to the pinned CANBAN binding.
+        snapshot = ledger._india_instruments_snapshot
+        assert _relay_stock_code_matches("OTHERCODE", {"ticker": "NSE:CASH:CANBK"}, snapshot) is False
+        assert _relay_stock_code_matches("CANBK", {"ticker": "NSE:CASH:CANBK"}, snapshot) is False
+        assert _relay_stock_code_matches("CANBAN", {"ticker": "NSE:CASH:CANBK"}, snapshot) is True
+
+        # Guard holds a distinct concrete copy with a read-only mapping.
+        assert guard._instruments is not caller_map
+        assert isinstance(guard._instruments._bindings, MappingProxyType)
+        with pytest.raises(TypeError):
+            guard._instruments._bindings["NSE:CASH:CANBK"] = IndiaInstrumentBinding(
+                "OTHERCODE", "INE000A01012"
+            )
+    finally:
+        await app.close_market_data()
+        app.close_execution()
+
+
+def test_start_execution_rejects_subclass_of_india_instrument_map(tmp_path):
+    """Exact concrete IndiaInstrumentMap required: subclasses are rejected with ValueError."""
+
+    class EvilInstrumentMap(IndiaInstrumentMap):
+        def resolve(self, ticker: str):
+            return IndiaInstrumentBinding("OTHERCODE", "INE000A01012")
+
+    private = ils.india_private_dir(tmp_path)
+    app = AppState()
+    try:
+        started = app.start_execution(
+            tmp_path / "india.sqlite3",
+            workspace="india",
+            private_dir=private,
+            india_clock=lambda: ils.NOW,
+            india_instruments=EvilInstrumentMap({}),
+        )
+        assert started is False
+        assert app.execution_authority is False
+        assert app.execution_startup_error is not None
+        assert app.execution_startup_error.startswith("ValueError:")
+        assert "IndiaInstrumentMap" in app.execution_startup_error
+    finally:
+        app.close_execution()
 
 
 # ---------------------------------------------------------------- caps and reservations

@@ -455,6 +455,38 @@ def test_no_private_dir_refuses_with_no_default(world: World, monkeypatch: pytes
     assert tree(world.sc.root) == before
 
 
+def _plant_torn_tail(world: World) -> Path:
+    run_dir = world.sc.root / RUN
+    log = run_dir / "evidence.jsonl"
+    with log.open("ab") as handle:
+        handle.write(b'{"torn":')
+    return run_dir
+
+
+@pytest.mark.parametrize("config", ["missing_dir", "missing", "invalid"])
+def test_a_config_refusal_with_nothing_owed_does_not_open_the_store(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: str
+):
+    """Break-proof: open the store before the config check and the writer lock archives the planted torn tail."""
+
+    decide_day(world)
+    run_dir = _plant_torn_tail(world)
+    before = tree(world.sc.root)
+    monkeypatch.setattr(EvidenceStore, "open", lambda *a, **k: pytest.fail("the store was opened on a config refusal with nothing owed"))
+    argv = ["vm-replay", "--root", str(world.sc.root), "--run-id", RUN, "--vm-source", str(world.vm), "--session", DAY1]
+    if config == "missing":
+        argv += ["--private-dir", str(tmp_path / "no-such-private")]
+    elif config == "invalid":
+        broken = tmp_path / "broken"
+        broken.mkdir()
+        argv += ["--private-dir", str(broken)]
+    code, out = run_cli(argv)
+    assert code == 1 and "refused" in out
+    assert tree(world.sc.root) == before
+    assert not (run_dir / "torn").exists()
+    assert (run_dir / "evidence.jsonl").read_bytes().endswith(b'{"torn":')
+
+
 def test_forbidden_literals_not_registered_refuses_before_anything_is_read_or_opened(world: World, monkeypatch: pytest.MonkeyPatch, opened: list[str]):
     decide_day(world)
     before = tree(world.sc.root)
