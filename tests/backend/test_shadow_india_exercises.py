@@ -34,6 +34,7 @@ import shadow_india
 import shadow_india.runner as runner_module
 import test_shadow_india_runner as rt
 import relay_orders_support as ros
+from repo_scan_support import iter_repo_files
 from shadow_india import policy
 from shadow_india.reconcile import log_review
 from shadow_india.evidence import RUN_CLASSES, EvidenceCorrupt, EvidenceStore
@@ -907,7 +908,7 @@ def test_the_support_module_lives_under_tests_only():
     assert here.is_relative_to(ROOT / "tests" / "backend") and here.name == f"{SUPPORT_MODULE}.py"
     copies = [
         path for base in (ROOT / "backend", ROOT / "gateway", ROOT / "tests")
-        for path in base.rglob(f"{SUPPORT_MODULE}*") if ".venv" not in path.parts and "__pycache__" not in path.parts
+        for path in iter_repo_files(base, suffix=None, name_prefix=SUPPORT_MODULE, skip_dirs={".venv", "__pycache__"})
     ]
     assert copies == [here]
 
@@ -916,9 +917,7 @@ def support_references(root: Path) -> list[str]:
     """Every .py file under ``root`` that imports the support module, by any spelling, or names it in a string."""
 
     hits = []
-    for path in sorted(root.rglob("*.py")):
-        if any(part in {".venv", "__pycache__", "node_modules", ".git"} for part in path.parts):
-            continue
+    for path in iter_repo_files(root):
         text = path.read_text(encoding="utf-8", errors="replace")
         if SUPPORT_MODULE not in text and "FakeSigner" not in text:
             continue
@@ -930,9 +929,7 @@ def import_hits(root: Path) -> list[str]:
     """The AST view: an import statement or an ``import_module``/``__import__`` call naming the support module."""
 
     hits = []
-    for path in sorted(root.rglob("*.py")):
-        if any(part in {".venv", "__pycache__", "node_modules", ".git"} for part in path.parts):
-            continue
+    for path in iter_repo_files(root):
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
         for node in ast.walk(tree):
             names: list[str] = []

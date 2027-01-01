@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Set
 
 import pytest
+from repo_scan_support import iter_repo_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND = REPO_ROOT / "backend"
@@ -256,11 +257,7 @@ LEGACY_LITERALS = (
 
 
 def _backend_python_files() -> List[Path]:
-    return sorted(
-        p
-        for p in BACKEND.rglob("*.py")
-        if ".venv" not in p.parts and "__pycache__" not in p.parts
-    )
+    return list(iter_repo_files(BACKEND, skip_dirs={".venv", "__pycache__"}))
 
 
 def _swift_files() -> List[Path]:

@@ -32,6 +32,7 @@ import cas_testkit as ck
 import duckdb
 import pilot_data_testkit as kit
 import pytest
+from repo_scan_support import is_inside_virtualenv, iter_repo_files
 from costs import cas_class
 from costs.core import ScheduleError
 from costs.cas_class import (
@@ -807,11 +808,14 @@ REPO_BACKEND = REPO / "backend"
 
 
 def _repo_local(module: types.ModuleType) -> bool:
-    """Under ``backend/`` and not a virtualenv: the uv venv lives in ``backend/.venv``, so third parties sit below it too."""
+    """Under ``backend/`` and not a virtualenv: third parties can live in ``backend/.venv`` or ``backend/venv_*``."""
     home = getattr(module, "__file__", None)
-    if home is None or not Path(home).resolve().is_relative_to(REPO_BACKEND):
+    if home is None:
         return False
-    return not {".venv", "site-packages"} & set(Path(home).resolve().relative_to(REPO_BACKEND).parts)
+    resolved = Path(home).resolve()
+    if not resolved.is_relative_to(REPO_BACKEND):
+        return False
+    return not is_inside_virtualenv(resolved, REPO_BACKEND, skip_dirs={".venv", "site-packages"})
 
 
 def _module_object(node: ast.expr, scope: dict[str, Any]) -> types.ModuleType | None:
@@ -1596,8 +1600,8 @@ def test_cas_decision_paths_use_resolve_broker_only() -> None:
     offenders: list[str] = []
     roots = [REPO / "backend", REPO / "gateway", REPO / "scripts"]
     for root in roots:
-        for path in sorted(root.rglob("*.py")) if root.is_dir() else []:
-            if path.name == "cas_snapshots.py" or ".venv" in path.parts:
+        for path in iter_repo_files(root, skip_dirs={".venv"}):
+            if path.name == "cas_snapshots.py":
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
