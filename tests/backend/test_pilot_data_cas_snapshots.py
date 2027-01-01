@@ -11,6 +11,8 @@ only for this procedure and are pinned by its fingerprint.
 from __future__ import annotations
 
 import ast
+import importlib
+import importlib.util
 import sys
 import dataclasses
 import functools
@@ -49,6 +51,7 @@ from costs.cas_class import (
 import pilot_data.core
 from market_data import models as market_models
 from pilot_data import cas_snapshots as cs
+from pilot_data.cas_snapshots import INDEX_SCHEMA
 from pilot_data import core as pd_core
 from pilot_data import models as pd_models
 from pilot_data import security_master as sm
@@ -820,6 +823,204 @@ OWNER_CLASSES = (PilotDataStore, pd_models.SecurityMasterRow)
 READ_THROUGH = {"_sm", "_models", "store", "_store", "_core", "_pd_models"}
 
 
+@dataclasses.dataclass(frozen=True)
+class _ModuleProvenance:
+    import_origins: dict[str, set[bool | None]]
+    local_bindings: set[str]
+    has_risky_star_import: bool
+
+
+def _store_names(target: ast.AST) -> set[str]:
+    return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)}
+
+
+def _pattern_names(pattern: ast.AST) -> set[str]:
+    found: set[str] = set()
+    for sub in ast.walk(pattern):
+        if isinstance(sub, ast.MatchAs) and sub.name:
+            found.add(sub.name)
+        elif isinstance(sub, ast.MatchStar) and sub.name:
+            found.add(sub.name)
+        elif isinstance(sub, ast.MatchMapping) and sub.rest:
+            found.add(sub.rest)
+    return found
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _module_source(module: types.ModuleType) -> str | None:
+    home = getattr(module, "__file__", None)
+    if home is not None:
+        path = Path(home)
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    try:
+        return inspect.getsource(module)
+    except (OSError, TypeError):
+        return None
+
+
+def _repo_local_path(home: str | Path | None) -> bool:
+    if home is None:
+        return False
+    resolved = Path(home).resolve()
+    if not resolved.is_relative_to(REPO_BACKEND):
+        return False
+    return not {".venv", "site-packages"} & set(resolved.relative_to(REPO_BACKEND).parts)
+
+
+def _repo_local_spec(spec: Any) -> bool | None:
+    if spec is None:
+        return None
+    if spec.origin in ("built-in", "frozen"):
+        return False
+    if spec.origin is not None:
+        return _repo_local_path(spec.origin)
+    if spec.submodule_search_locations:
+        return any(_repo_local_path(loc) for loc in spec.submodule_search_locations)
+    return None
+
+
+def _repo_local_module_name(module_name: str) -> bool | None:
+    """True if ``module_name`` resolves under ``backend/`` (excluding venv/site-packages), False if proven external
+    (stdlib, built-in, frozen, third-party, or outside ``backend/``), and None if resolution fails."""
+    if module_name in sys.modules:
+        loaded = sys.modules[module_name]
+        if loaded is None:
+            return None
+        if getattr(loaded, "__file__", None) is not None:
+            return _repo_local(loaded)
+        return _repo_local_spec(getattr(loaded, "__spec__", None))
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except (ImportError, ValueError, AttributeError):
+        return None
+    return _repo_local_spec(spec)
+
+
+def _module_binding_provenance(defining_module: types.ModuleType) -> _ModuleProvenance:
+    """Collect module-level import origins and local bindings without descending into defs, classes, or lambdas."""
+    source = _module_source(defining_module)
+    if source is None:
+        return _ModuleProvenance({}, set(), True)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return _ModuleProvenance({}, set(), True)
+
+    import_origins: dict[str, set[bool | None]] = {}
+    local_bindings: set[str] = set()
+    has_risky_star_import = False
+    package = getattr(defining_module, "__package__", "") or ""
+
+    def scan_expr(expr: ast.AST | None) -> None:
+        if expr is None or isinstance(expr, (*_FUNCTION_NODES, ast.ClassDef)):
+            return
+        if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name):
+            local_bindings.add(expr.target.id)
+        for child in ast.iter_child_nodes(expr):
+            scan_expr(child)
+
+    def record_import(node: ast.Import) -> None:
+        for alias in node.names:
+            bound = alias.asname or alias.name.split(".", 1)[0]
+            mod_name = alias.name if alias.asname else bound
+            import_origins.setdefault(bound, set()).add(_repo_local_module_name(mod_name))
+
+    def record_import_from(node: ast.ImportFrom) -> None:
+        nonlocal has_risky_star_import
+        if node.level:
+            if not package:
+                target_mod = None
+            else:
+                try:
+                    target_mod = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+                except (ImportError, ValueError):
+                    target_mod = None
+        else:
+            target_mod = node.module
+        origin = _repo_local_module_name(target_mod) if target_mod else None
+        for alias in node.names:
+            if alias.name == "*":
+                if origin is not False:
+                    has_risky_star_import = True
+                continue
+            bound = alias.asname or alias.name
+            import_origins.setdefault(bound, set()).add(origin)
+
+    def scan_stmt(stmt: ast.stmt) -> None:
+        if isinstance(stmt, ast.Import):
+            record_import(stmt)
+        elif isinstance(stmt, ast.ImportFrom):
+            record_import_from(stmt)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local_bindings.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                local_bindings.update(_store_names(tgt))
+            scan_expr(stmt.value)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                local_bindings.update(_store_names(stmt.target))
+                scan_expr(stmt.value)
+        elif isinstance(stmt, ast.AugAssign):
+            local_bindings.update(_store_names(stmt.target))
+            scan_expr(stmt.value)
+        elif isinstance(stmt, ast.If):
+            if _is_type_checking_guard(stmt.test):
+                for s in stmt.orelse:
+                    scan_stmt(s)
+                return
+            scan_expr(stmt.test)
+            for s in stmt.body + stmt.orelse:
+                scan_stmt(s)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            local_bindings.update(_store_names(stmt.target))
+            scan_expr(stmt.iter)
+            for s in stmt.body + stmt.orelse:
+                scan_stmt(s)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                scan_expr(item.context_expr)
+                if item.optional_vars is not None:
+                    local_bindings.update(_store_names(item.optional_vars))
+            for s in stmt.body:
+                scan_stmt(s)
+        elif isinstance(stmt, ast.While):
+            scan_expr(stmt.test)
+            for s in stmt.body + stmt.orelse:
+                scan_stmt(s)
+        elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+            for s in stmt.body + stmt.orelse + stmt.finalbody:
+                scan_stmt(s)
+            for handler in stmt.handlers:
+                if handler.name:
+                    local_bindings.add(handler.name)
+                for s in handler.body:
+                    scan_stmt(s)
+        elif isinstance(stmt, ast.Match):
+            scan_expr(stmt.subject)
+            for case in stmt.cases:
+                local_bindings.update(_pattern_names(case.pattern))
+                scan_expr(case.guard)
+                for s in case.body:
+                    scan_stmt(s)
+        else:
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.expr):
+                    scan_expr(child)
+
+    for stmt in tree.body:
+        scan_stmt(stmt)
+    return _ModuleProvenance(import_origins, local_bindings, has_risky_star_import)
+
+
 def _repo_local_value(value: Any) -> bool:
     """True when ``value`` is defined in this repo's backend, so a class-body read of it can drift without the
     fingerprinted source changing. Third-party names such as pydantic ``Field`` are pinned by the class source hash."""
@@ -832,22 +1033,57 @@ def _repo_local_value(value: Any) -> bool:
     return module is not None and _repo_local(module)
 
 
+def _is_repo_local_class_body_global(
+    name: str,
+    value: Any,
+    defining_module: types.ModuleType,
+    provenance: _ModuleProvenance,
+) -> bool:
+    """True when a class-body global can drift without the class source changing.
+
+    Runtime ``value.__module__`` misses constants and config instances whose types are built-in or third-party
+    (``int``, ``str``, ``dict``, ``SimpleNamespace``). Check module-level binding provenance too:
+    - Bindings imported from a repo-local module are repo-local.
+    - Inside a repo-local defining module, only bindings proven to come solely from non-repo imports (with no
+      local rebinding and no unresolved or repo-local star import) are exempt.
+    """
+    if _repo_local_value(value):
+        return True
+    origins = provenance.import_origins.get(name, set())
+    if True in origins:
+        return True
+    if _repo_local(defining_module):
+        if provenance.has_risky_star_import or name in provenance.local_bindings:
+            return True
+        return not (origins and origins == {False})
+    return False
+
+
 def uncovered_dependencies() -> list[str]:
     """Globals and store or row methods that a fingerprinted callable reads but the fingerprint does not cover."""
     covered_attrs = {attr for _, _, attr in cs.FINGERPRINTED}
     covered = covered_attrs | set(cs.FINGERPRINTED_VALUE_NAMES) | set(cs.INERT_GLOBALS)
     whole_classes = {getattr(owner, attr) for _, owner, attr in cs.FINGERPRINTED if inspect.isclass(getattr(owner, attr))}
+    provenance_by_module: dict[int, _ModuleProvenance] = {}
     problems: list[str] = []
     for name, owner, attr in cs.FINGERPRINTED:
         target = getattr(owner, attr)
+        defining_module = sys.modules[target.__module__]
         for names, _, module_globals, is_class_body in _units_with_origin(target):
             used = {n for n in names if n in module_globals and not n.startswith("__")
                     and not isinstance(module_globals[n], types.ModuleType)}
             # Class-body units also see third-party constructors (Field, ConfigDict). Those cannot change impl_sha256
-            # without a source edit; only repo-local helpers are fingerprint gaps. Function units, including assigned
-            # members whose tree is an ast.Module, keep the original global check.
+            # without a source edit; repo-local helpers, constants, and config bindings are fingerprint gaps.
+            # Function units, including assigned members whose tree is an ast.Module, keep the original global check.
             if is_class_body:
-                used = {n for n in used if _repo_local_value(module_globals[n])}
+                prov = provenance_by_module.get(id(defining_module))
+                if prov is None:
+                    prov = _module_binding_provenance(defining_module)
+                    provenance_by_module[id(defining_module)] = prov
+                used = {
+                    n for n in used
+                    if _is_repo_local_class_body_global(n, module_globals[n], defining_module, prov)
+                }
             problems += [f"{name}: global {n}" for n in sorted(used - covered)]
             for cls in OWNER_CLASSES:
                 for n in sorted(names):
@@ -875,10 +1111,7 @@ REPO_BACKEND = REPO / "backend"
 
 def _repo_local(module: types.ModuleType) -> bool:
     """Under ``backend/`` and not a virtualenv: the uv venv lives in ``backend/.venv``, so third parties sit below it too."""
-    home = getattr(module, "__file__", None)
-    if home is None or not Path(home).resolve().is_relative_to(REPO_BACKEND):
-        return False
-    return not {".venv", "site-packages"} & set(Path(home).resolve().relative_to(REPO_BACKEND).parts)
+    return _repo_local_path(getattr(module, "__file__", None))
 
 
 def _module_object(node: ast.expr, scope: dict[str, Any]) -> types.ModuleType | None:
@@ -1167,6 +1400,85 @@ def test_cas_procedure_fingerprint_walk_reads_a_class_body_annotation_default(
     assert uncovered_module_attribute_reads() == []
     _fingerprint_only(monkeypatch, "test.Holder", _ClassBodyAnnotationHolder)
     assert uncovered_module_attribute_reads() == ["test.Holder: module read pd_core.utc_now"]
+
+
+class _ClassBodyImportedRepoConstHolder:
+    schema = INDEX_SCHEMA
+
+
+def test_cas_procedure_fingerprint_walk_catches_imported_repo_constant_in_class_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A built-in value (str) imported from a repo-local module has no __module__ attribute.
+    Binding provenance must still flag the class-body read as an uncovered global."""
+    assert not _repo_local_value(INDEX_SCHEMA)
+    _fingerprint_only(monkeypatch, "test.ImportedRepoConstHolder", _ClassBodyImportedRepoConstHolder)
+    assert "test.ImportedRepoConstHolder: global INDEX_SCHEMA" in uncovered_dependencies()
+
+
+def test_cas_procedure_fingerprint_walk_tracks_repo_local_class_body_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside a repo-local module, class-body reads of same-module constants, imported repo constants,
+    config instances, and ``import <repo_mod>`` attribute reads are all flagged, while genuine
+    third-party ``pydantic.Field`` stays clean."""
+    fake_backend = tmp_path / "backend"
+    pkg = fake_backend / "fake_cas_prov_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cfg.py").write_text(
+        "from types import SimpleNamespace\n"
+        "REPO_LIMIT = 42\n"
+        "REPO_MAP = {'mode': 'strict'}\n"
+        "REPO_CFG = SimpleNamespace(enabled=True)\n"
+        "MOD_LIMIT = 7\n",
+        encoding="utf-8",
+    )
+    (pkg / "holder.py").write_text(
+        "import fake_cas_prov_pkg.cfg\n"
+        "from pydantic import Field\n"
+        "from . import cfg as rel_cfg\n"
+        "from .cfg import REPO_CFG, REPO_LIMIT as LIM\n"
+        "from fake_cas_prov_pkg.cfg import REPO_MAP\n"
+        "LOCAL_LIMIT = 9\n"
+        "\n"
+        "class Holder:\n"
+        "    ok = Field(default=1)\n"
+        "    a = LIM\n"
+        "    b = REPO_MAP\n"
+        "    c = REPO_CFG\n"
+        "    d = LOCAL_LIMIT\n"
+        "    e = rel_cfg.MOD_LIMIT\n"
+        "    f = fake_cas_prov_pkg.cfg.MOD_LIMIT\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(fake_backend))
+    monkeypatch.setattr(sys.modules[__name__], "REPO_BACKEND", fake_backend)
+    importlib.invalidate_caches()
+    created = ("fake_cas_prov_pkg", "fake_cas_prov_pkg.cfg", "fake_cas_prov_pkg.holder")
+    try:
+        holder_mod = importlib.import_module("fake_cas_prov_pkg.holder")
+        assert not _repo_local_value(holder_mod.LIM)
+        assert not _repo_local_value(holder_mod.REPO_MAP)
+        assert not _repo_local_value(holder_mod.REPO_CFG)
+        assert not _repo_local_value(holder_mod.LOCAL_LIMIT)
+        assert not _repo_local_value(holder_mod.Field)
+        monkeypatch.setattr(cs, "FINGERPRINTED", (("fake.Holder", holder_mod, "Holder"),))
+        problems = uncovered_dependencies()
+        assert sorted(problems) == [
+            "fake.Holder: global LIM",
+            "fake.Holder: global LOCAL_LIMIT",
+            "fake.Holder: global REPO_CFG",
+            "fake.Holder: global REPO_MAP",
+        ]
+        assert uncovered_module_attribute_reads() == [
+            "fake.Holder: module read fake_cas_prov_pkg.cfg.MOD_LIMIT",
+            "fake.Holder: module read rel_cfg.MOD_LIMIT",
+        ]
+    finally:
+        for mod_name in reversed(created):
+            sys.modules.pop(mod_name, None)
 
 
 def test_cas_procedure_fingerprint_walk_catches_an_uncovered_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
