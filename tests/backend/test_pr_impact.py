@@ -513,7 +513,9 @@ def test_footprint_flags_what_safety_guard_flags():
         ("deleted test", "tests/backend/test_gone.py"),
         ("test moved out", "scripts/moved.py"),
         ("path", ".github/workflows/ci.yml"),
+        ("path", "gateway/vm/a.py"),
     }
+    assert ("path", "README.md") not in flagged
 
 
 def ctx_for(files=FILES, labeled=False, draft=False, base="main", parent=None,
@@ -528,11 +530,13 @@ def test_render_footprint_lists_safety_paths_and_label_note():
     body = pri.render_footprint(ctx_for())
     assert "| Backend app | 3 | +14 | -4 |" in body
     assert "| **Total** | **14** | **+85** | **-20** |" in body  # two malformed entries skipped
-    assert "**Safety paths (5).**" in body and "`safety-reviewed` label" in body
+    assert "**Safety paths (6).**" in body and "`safety-reviewed` label" in body
     assert "Label: missing." in body
     assert "- `backend/new_name.py` (renamed from `backend/brokers/old.py`)" in body
     assert "- `tests/backend/test_gone.py` (deleted test)" in body
     assert "- `scripts/moved.py` (test moved out of `tests/backend/moved.py`)" in body
+    assert "- `gateway/vm/a.py` (added)" in body
+    assert "- `README.md`" not in body.split("**Safety paths (6).**", 1)[1]
     assert "No safety paths touched." in pri.render_footprint(ctx_for(files=FILES[:1]))
     assert "Unavailable" in pri.render_footprint(None)
 

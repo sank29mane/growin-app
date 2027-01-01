@@ -1927,6 +1927,8 @@ def _guard_exit(tmp_path: Path, rel_path: str, reviewed: str = "false") -> int:
         "gateway/vm/gateway_vm/orders/__init__.py",
         "gateway/vm/gateway_vm/orders/data/nse_cash_tick_sizes.json",
         "gateway/vm/gateway_vm/orders/deeper/still/file.py",
+        "gateway/vm/gateway_vm/egress.py",
+        "gateway/ORDERS-API.md",
         "backend/risk_india/limits.py",
         "backend/risk_india/sub/deep/state.py",
     ],
@@ -1937,7 +1939,7 @@ def test_safety_guard_blocks_unlabelled_changes_to_the_order_trees(tmp_path, rel
 
 @pytest.mark.parametrize(
     "rel_path",
-    ["gateway/vm/gateway_vm/egress.py", "docs/notes.md", "gateway/ORDERS-API.md", "backend/risk_indiana/x.py"],
+    ["docs/notes.md", "backend/risk_indiana/x.py"],
 )
 def test_safety_guard_does_not_over_match(tmp_path, rel_path):
     assert _guard_exit(tmp_path, rel_path) == 0
