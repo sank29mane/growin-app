@@ -31,7 +31,7 @@ struct TradeApprovalSheet: View {
                 Label(title, systemImage: "checkmark.shield")
                     .font(.title2.bold())
                 Spacer()
-                Text(isPractice ? "PRACTICE · DEMO" : "PAPER ONLY")
+                Text(isPractice ? "DEMO" : "PAPER")
                     .font(.caption.bold())
                     .foregroundStyle(isPractice ? .blue : .orange)
             }
@@ -79,7 +79,7 @@ struct TradeApprovalSheet: View {
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color.pnlDown)
             }
 
             HStack {

@@ -11,7 +11,7 @@ struct PerformanceMetricsOverlay: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Circle()
-                    .fill(fps >= 115 ? Color.stitchNeonGreen : .growinRed)
+                    .fill(fps >= 115 ? Color.pnlUp : .pnlDown)
                     .frame(width: 8, height: 8)
                 
                 Text("\(fps) FPS")

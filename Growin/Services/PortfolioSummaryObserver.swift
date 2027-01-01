@@ -40,13 +40,7 @@ class PortfolioSummaryObserver {
             
             self.lastSummary = decoded.summary
             self.positions = decoded.positions ?? []
-            
-            // Update Menu Bar Label
-            if let pnl = decoded.summary?.totalPnl {
-                let sign = pnl >= 0 ? "+" : ""
-                self.menuBarLabel = "G: \(sign)£\(pnl.formatted(.number.precision(.fractionLength(0))))"
-                self.menuBarIcon = pnl >= 0 ? "chart.line.uptrend.xyaxis" : "chart.line.downtrend.xyaxis"
-            }
+            // Menu bar chrome is owned by FrontWindowChrome, not portfolio P&L.
         } catch {
             print("❌ Summary observer fetch error: \(error)")
         }

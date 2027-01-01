@@ -40,7 +40,7 @@ struct WelcomeView: View {
                         .font(.system(size: 48, weight: .light))
                         .foregroundStyle(
                             LinearGradient(
-                                colors: [.brutalChartreuse, .cyan],
+                                colors: [.brutalOffWhite, .cyan],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )

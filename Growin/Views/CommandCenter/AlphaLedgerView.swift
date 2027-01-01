@@ -66,11 +66,11 @@ struct LedgerRow: View {
             // Technical Alpha Value in Space Grotesk
             Text(String(format: "%+.4f", asset.alpha))
                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 14))
-                .foregroundStyle(asset.alpha > 0.1 ? Color.brutalChartreuse : Color.brutalOffWhite)
+                .foregroundStyle(asset.alpha > 0.1 ? Color.brutalOffWhite : Color.brutalOffWhite)
             
             // Status Indicator (Brutal Accent)
             Rectangle()
-                .fill(asset.alpha > 0.1 ? Color.brutalChartreuse : Color.white.opacity(0.15))
+                .fill(asset.alpha > 0.1 ? Color.brutalOffWhite : Color.white.opacity(0.15))
                 .frame(width: 4, height: 32)
                 .padding(.leading, 16)
         }

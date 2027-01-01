@@ -108,7 +108,7 @@ struct ReasoningTraceView: View, Equatable {
                             // Action to implement or confirm
                         }
                         
-                        PremiumButton(title: "No, Challenge", icon: "exclamationmark.bubble.fill", color: .growinRed) {
+                        PremiumButton(title: "No, Challenge", icon: "exclamationmark.bubble.fill", color: .pnlDown) {
                             // Action to open ChallengeLogicView
                         }
                     }

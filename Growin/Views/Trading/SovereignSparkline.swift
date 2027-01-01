@@ -42,7 +42,7 @@ struct SovereignSparkline: View {
         Color.black.ignoresSafeArea()
         SovereignSparkline(
             data: [10, 12, 11, 14, 13, 16, 15, 18],
-            color: Color.brutalChartreuse
+            color: Color.brutalOffWhite
         )
         .padding()
     }

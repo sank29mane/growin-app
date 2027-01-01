@@ -11,10 +11,7 @@ public struct SovereignSidebar: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("GROWIN")
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 14, weight: .bold))
-                    .foregroundStyle(Color.brutalChartreuse)
-                Text("ALPHA v1.30")
-                    .font(SovereignTheme.Fonts.monacoTechnical(size: 10))
-                    .foregroundStyle(Color.brutalOffWhite.opacity(0.4))
+                    .foregroundStyle(Color.brutalOffWhite)
             }
             .padding(.bottom, 24)
             
@@ -29,16 +26,6 @@ public struct SovereignSidebar: View {
             }
             
             Spacer()
-            
-            // Footnote: Archival Meta
-            VStack(alignment: .leading, spacing: 4) {
-                Text("MARKET: LONDON")
-                    .font(SovereignTheme.Fonts.spaceGrotesk(size: 10))
-                    .foregroundStyle(Color.brutalChartreuse.opacity(0.8))
-                Text("AGENT: JULES-01")
-                    .font(SovereignTheme.Fonts.monacoTechnical(size: 8))
-                    .foregroundStyle(Color.brutalOffWhite.opacity(0.3))
-            }
         }
         .padding(20)
         .frame(minWidth: 180, maxWidth: 240)
@@ -60,7 +47,7 @@ private struct SidebarLink: View {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.system(size: 14))
-                    .foregroundStyle(selection == tab ? Color.brutalChartreuse : Color.brutalOffWhite.opacity(0.6))
+                    .foregroundStyle(selection == tab ? Color.brutalOffWhite : Color.brutalOffWhite.opacity(0.6))
                     .frame(width: 20)
                 
                 Text(title)

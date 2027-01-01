@@ -1,7 +1,7 @@
 import Foundation
 import CoreML
 
-/// SOTA 2026 Native ANE Inference Bridge
+/// SOTA 2026 Native on-device inference bridge
 /// Handles loading and executing the NeuralJMCE model on the M4 NPU.
 class JMCEInference {
     
@@ -19,7 +19,7 @@ class JMCEInference {
     private func loadModel(named name: String) {
         let config = MLModelConfiguration()
         
-        // SOTA: Target ANE primarily, fallback to GPU
+        // SOTA: Target the on-device accelerator primarily, fallback to GPU
         config.computeUnits = .all 
         
         // Optimization for M4 Pro: Allow high-precision 
@@ -30,7 +30,7 @@ class JMCEInference {
             // Note: The model must be added to the Xcode project and exported as .mlmodel or .mlpackage
             if let modelURL = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
                 self.model = try MLModel(contentsOf: modelURL, configuration: config)
-                print("✅ JMCE Inference: Loaded on ANE/NPU")
+                print("✅ JMCE Inference: Loaded on NPU")
             } else {
                 print("⚠️ JMCE Inference: Model not found in bundle. Waiting for export.")
             }

@@ -7,7 +7,7 @@ import SwiftUI
 @main
 struct GrowinApp: App {
     @State private var isBackendRunning = false
-    @State private var portfolioObserver = PortfolioSummaryObserver.shared
+    @State private var windowChrome = FrontWindowChrome.shared
     
     init() {
         // All launch migrations go through one guarded entry point. It skips them when
@@ -60,26 +60,38 @@ struct GrowinApp: App {
         
         
         WindowGroup(id: "live-charts") {
-            if #available(macOS 15.0, *) {
-                StockChartView(viewModel: StockChartViewModel(symbol: "AAPL"))
-                    .preferredColorScheme(.dark)
-                    .containerBackground(.thinMaterial, for: .window)
-            } else {
-                StockChartView(viewModel: StockChartViewModel(symbol: "AAPL"))
-                    .preferredColorScheme(.dark)
+            WorkspaceWindowChrome(
+                workspace: .uk,
+                mode: .unknown,
+                publishesIndiaHaltHeadroom: false
+            ) {
+                if #available(macOS 15.0, *) {
+                    StockChartView(viewModel: StockChartViewModel(symbol: "AAPL"))
+                        .preferredColorScheme(.dark)
+                        .containerBackground(.thinMaterial, for: .window)
+                } else {
+                    StockChartView(viewModel: StockChartViewModel(symbol: "AAPL"))
+                        .preferredColorScheme(.dark)
+                }
             }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
 
         WindowGroup(id: "agent-console") {
-            if #available(macOS 15.0, *) {
-                IntelligentConsoleView()
-                    .preferredColorScheme(.dark)
-                    .containerBackground(.thinMaterial, for: .window)
-            } else {
-                IntelligentConsoleView()
-                    .preferredColorScheme(.dark)
+            WorkspaceWindowChrome(
+                workspace: nil,
+                mode: .research,
+                publishesIndiaHaltHeadroom: false
+            ) {
+                if #available(macOS 15.0, *) {
+                    IntelligentConsoleView()
+                        .preferredColorScheme(.dark)
+                        .containerBackground(.thinMaterial, for: .window)
+                } else {
+                    IntelligentConsoleView()
+                        .preferredColorScheme(.dark)
+                }
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -90,20 +102,15 @@ struct GrowinApp: App {
                 .frame(width: 500, height: 600)
         }
         
-        // Native macOS Menu Bar Extra
-        MenuBarExtra(portfolioObserver.menuBarLabel, systemImage: portfolioObserver.menuBarIcon) {
+        // Native macOS Menu Bar Extra: halt headroom for the front window only.
+        MenuBarExtra(windowChrome.menuBarLabel, systemImage: windowChrome.menuBarGlyph) {
             Group {
-                if let summary = portfolioObserver.lastSummary {
-                    let totalVal = summary.currentValue ?? 0
-                    Text("Total Value: £\(totalVal.formatted(.number.precision(.fractionLength(2))))")
-                    
-                    let pnl = summary.totalPnl ?? 0
-                    Text("Day's P&L: \(pnl >= 0 ? "+" : "")£\(pnl.formatted(.number.precision(.fractionLength(2))))")
-                        .foregroundColor(pnl >= 0 ? .green : .red)
-                    
-                    Divider()
-                }
-                
+                Text(windowChrome.menuBarLabel)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+
+                Divider()
+
                 Button("Open Portfolio") {
                     NSApp.activate(ignoringOtherApps: true)
                     DispatchQueue.main.async {

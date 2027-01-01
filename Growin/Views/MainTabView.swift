@@ -39,7 +39,7 @@ public struct MainTabView: View {
                     Text("SOVEREIGN")
                         .font(SovereignTheme.Fonts.notoSerif(size: 20, weight: .bold))
                         .italic()
-                        .foregroundStyle(Color.brutalChartreuse)
+                        .foregroundStyle(Color.brutalOffWhite)
                     
                     Text("ALPHA_COMMAND_CENTER")
                         .font(SovereignTheme.Fonts.monacoTechnical(size: 8))
@@ -93,9 +93,9 @@ public struct MainTabView: View {
                             }
                             .padding(.horizontal, 20)
                             .frame(height: 48)
-                            .foregroundStyle(Color.brutalChartreuse)
-                            .background(Color.brutalChartreuse.opacity(0.05))
-                            .border(Color.brutalChartreuse.opacity(0.3), width: 1)
+                            .foregroundStyle(Color.brutalOffWhite)
+                            .background(Color.brutalOffWhite.opacity(0.05))
+                            .border(Color.brutalOffWhite.opacity(0.3), width: 1)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Launch Workspace")
@@ -112,7 +112,7 @@ public struct MainTabView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(Color.brutalChartreuse)
+                            .fill(Color.brutalOffWhite)
                             .frame(width: 6, height: 6)
                         Text("LSE_STATUS: OPEN")
                             .font(SovereignTheme.Fonts.monacoTechnical(size: 10))
@@ -160,7 +160,7 @@ public struct MainTabView: View {
                             Text("WORKSPACE")
                                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 10, weight: .bold))
                         }
-                        .foregroundColor(.brutalChartreuse)
+                        .foregroundColor(.brutalOffWhite)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Launch Workspace")
@@ -198,13 +198,13 @@ private struct SidebarButton: View {
                 
                 if isActive {
                     Rectangle()
-                        .fill(Color.brutalChartreuse)
+                        .fill(Color.brutalOffWhite)
                         .frame(width: 2, height: 16)
                 }
             }
             .padding(.horizontal, 20)
             .frame(height: 48) // High-density
-            .foregroundStyle(isActive ? Color.brutalChartreuse : (isHovered ? Color.white : Color.brutalOffWhite))
+            .foregroundStyle(isActive ? Color.brutalOffWhite : (isHovered ? Color.white : Color.brutalOffWhite))
             .background(isActive ? Color.white.opacity(0.05) : (isHovered ? Color.white.opacity(0.02) : Color.clear))
             .border(isActive ? Color.white.opacity(0.1) : Color.clear, width: 1) // 0px corners
         }

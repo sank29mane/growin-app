@@ -16,7 +16,7 @@ struct RelayOrderBatchView: View {
             if let failure = model.failure {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Batch stopped: \(failure.code)", systemImage: "exclamationmark.octagon.fill")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Color.pnlDown)
                     Text(failure.message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -26,7 +26,7 @@ struct RelayOrderBatchView: View {
                 }
             } else if model.isFinished {
                 Label("All \(model.items.count) orders approved. No order was placed with the broker.", systemImage: "checkmark.seal.fill")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.pnlUp)
             }
             controls
         }
@@ -139,8 +139,8 @@ private struct RelayOrderRow: View {
 
     private var statusColor: Color {
         switch item.state {
-        case .completed: return .green
-        case .failed: return .red
+        case .completed: return .pnlUp
+        case .failed: return .pnlDown
         case .reviewing, .signing: return .orange
         default: return .secondary
         }

@@ -106,7 +106,7 @@ struct SettingsOverlay: View {
                 
                 // Indicator
                 Rectangle()
-                    .fill(selectedTab == index ? Color.green : Color.clear)
+                    .fill(selectedTab == index ? Color.pnlUp : Color.clear)
                     .frame(height: 2)
                     .padding(.horizontal, 20)
             }

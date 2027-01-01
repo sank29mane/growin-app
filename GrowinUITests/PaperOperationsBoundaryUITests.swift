@@ -18,8 +18,12 @@ final class PaperOperationsBoundaryUITests: XCTestCase {
             "Paper Operations detail must show the PAPER OPERATIONS heading"
         )
         XCTAssertTrue(
-            app.staticTexts["PAPER ONLY · LOCAL REPLAY · NO BROKER"].waitForExistence(timeout: 5),
-            "Paper Operations detail must show the PAPER ONLY mode strip"
+            app.staticTexts["REPLAY"].waitForExistence(timeout: 5),
+            "Paper Operations detail must show the REPLAY mode band"
+        )
+        XCTAssertFalse(
+            app.staticTexts["PAPER ONLY · LOCAL REPLAY · NO BROKER"].exists,
+            "Paper Operations must not repeat a PAPER ONLY mode strip"
         )
 
         let start = app.buttons["Start Local Replay"]

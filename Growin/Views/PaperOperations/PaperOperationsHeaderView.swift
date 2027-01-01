@@ -10,15 +10,10 @@ struct PaperOperationsHeaderView: View {
 
                 Text(PaperOperationsCopy.subtitle)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                    .foregroundStyle(Color.brutalChartreuse)
+                    .foregroundStyle(Color.brutalOffWhite)
             }
 
             Spacer(minLength: 16)
-
-            Text(PaperOperationsCopy.modeStrip)
-                .font(SovereignTheme.Fonts.spaceGrotesk(size: 12, weight: .bold))
-                .foregroundStyle(Color.brutalOffWhite)
-                .multilineTextAlignment(.trailing)
         }
     }
 }

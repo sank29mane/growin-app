@@ -5,7 +5,6 @@ extension Color {
     static let stitchNeonIndigo = Color(hex: "6366F1")
     static let stitchNeonCyan = Color(hex: "06B6D4")
     static let stitchNeonPurple = Color(hex: "A855F7")
-    static let stitchNeonGreen = Color(hex: "10B981")
     static let stitchNeonYellow = Color(hex: "F59E0B")
     
     // MARK: - Brand Core Aliases
@@ -29,9 +28,10 @@ extension Color {
         endPoint: .bottomTrailing
     )
     
-    // MARK: - Semantic (High Contrast)
-    static let growinRed = Color(hex: "F43F5E") // Rose 500
-    static let growinGreen = stitchNeonGreen // Emerald 500
+    // MARK: - Semantic (muted P&L and breach)
+    static let pnlUp = Color(hex: "3D7A72")
+    static let pnlDown = Color(hex: "8C5A62")
+    static let breach = Color(hex: "C4314B")
     static let growinOrange = stitchNeonYellow // Amber 500
     
     // MARK: - Persona Colors

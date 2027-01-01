@@ -76,7 +76,7 @@ nonisolated enum PracticeApprovalPolicy {
 }
 
 nonisolated enum PracticeApprovalCopy {
-    static let banner = "PRACTICE · Trading 212 demo · virtual funds"
+    static let banner = "Trading 212 demo · virtual funds"
     static let sectionTitle = "Practice Approvals (Trading 212 demo)"
     static let explanation = "Review the server-frozen practice order. Your local key signs these exact fields; Touch ID confirms one LIMIT DAY order to the Trading 212 demo account. Live trading is never signed here."
     static let approveTitle = "Sign and approve practice order"

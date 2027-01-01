@@ -175,13 +175,13 @@ struct QuickActionHITLCard: View {
                             .foregroundStyle(.white)
                         Text(action.action)
                             .premiumTypography(.overline)
-                            .foregroundStyle(action.action.contains("Abort") ? Color.growinRed : Color.stitchNeonGreen)
+                            .foregroundStyle(action.action.contains("Abort") ? Color.pnlDown : Color.pnlUp)
                     }
                     Spacer()
                     
                     // Dividend Badge
                     Image(systemName: "dollarsign.circle.fill")
-                        .foregroundStyle(Color.stitchNeonGreen)
+                        .foregroundStyle(Color.pnlUp)
                         .font(.system(size: 24))
                 }
                 
@@ -198,9 +198,9 @@ struct QuickActionHITLCard: View {
                             .premiumTypography(.overline)
                             .padding(.vertical, 10)
                             .frame(maxWidth: .infinity)
-                            .background(Color.stitchNeonGreen.opacity(0.15))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.stitchNeonGreen.opacity(0.5)))
-                            .foregroundStyle(Color.stitchNeonGreen)
+                            .background(Color.pnlUp.opacity(0.15))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pnlUp.opacity(0.5)))
+                            .foregroundStyle(Color.pnlUp)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Approve \(action.action)")
@@ -239,7 +239,7 @@ struct IncomeFlowChart: View {
                             x: .value("Date", point.date),
                             y: .value("Amount", point.amount)
                         )
-                        .foregroundStyle(Color.stitchNeonGreen)
+                        .foregroundStyle(Color.pnlUp)
                         .cornerRadius(6)
                     } else {
                         // Ghost/Hollow Outline (Soft Blue): Projected

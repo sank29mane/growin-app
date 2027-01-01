@@ -22,7 +22,7 @@ struct ChatReasoningTraceView: View {
                     } else {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 12))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Color.pnlUp)
                     }
                 }
 
@@ -112,8 +112,8 @@ struct ReasoningStepChip: View {
 
     private func colorForAgent(_ agent: String) -> Color {
         let lower = agent.lowercased()
-        if lower.contains("portfolio") { return .green }
-        if lower.contains("risk") { return .red }
+        if lower.contains("portfolio") { return .pnlUp }
+        if lower.contains("risk") { return .pnlDown }
         if lower.contains("trader") { return .orange }
         if lower.contains("research") { return .indigo }
         if lower.contains("coordinator") { return .cyan }

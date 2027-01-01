@@ -77,7 +77,7 @@ struct ApprovalSecuritySection: View {
                             ? "checkmark.shield.fill"
                             : "shield.slash"
                     )
-                    .foregroundStyle(isSelectedKeyConfigured ? .green : .secondary)
+                    .foregroundStyle(isSelectedKeyConfigured ? Color.pnlUp : Color.secondary)
                 } else {
                     Label("Select a workspace to manage its approval key", systemImage: "shield.slash")
                         .foregroundStyle(.secondary)
@@ -88,15 +88,15 @@ struct ApprovalSecuritySection: View {
                     .foregroundStyle(.secondary)
 
                 Text(workspace == .india
-                     ? "India approvals use a Secure Enclave key and ask for Touch ID on every signature."
-                     : "This free local mode prevents stale, altered, or replayed approvals, but it does not provide Touch ID or Secure Enclave isolation.")
+                     ? "India approvals use a hardware-backed key and ask for Touch ID on every signature."
+                     : "This free local mode prevents stale, altered, or replayed approvals, but it does not provide Touch ID or hardware-backed isolation.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 if let statusMessage {
                     Text(statusMessage)
                         .font(.caption)
-                        .foregroundStyle(statusIsError ? .red : .green)
+                        .foregroundStyle(statusIsError ? Color.pnlDown : Color.pnlUp)
                 }
 
                 Button { enroll() } label: {
@@ -314,7 +314,7 @@ struct AIConfigSection: View {
                 } else {
                     Label("Model registry unavailable. AI features answer 503 until a valid private/models.json is loaded.", systemImage: "bolt.slash.fill")
                         .font(.caption2)
-                        .foregroundColor(.red)
+                        .foregroundColor(.pnlDown)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
@@ -344,7 +344,7 @@ struct AIConfigSection: View {
             if role.keyConfigured == false {
                 Text("Key missing")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.red)
+                    .foregroundColor(.pnlDown)
             }
             Text("\(role.provider) / \(role.model)")
                 .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -517,7 +517,7 @@ struct AccountStatusSection: View {
         SettingsCard(title: "Connection Health", icon: "bolt.horizontal.fill") {
             VStack(spacing: 12) {
                 StatusRow(label: "Active Account", value: t212AccountType.uppercased(), color: .blue)
-                StatusRow(label: "Backend Server", value: backendStatus.isOnline ? "OPERATIONAL" : "OFFLINE", color: backendStatus.isOnline ? .green : .red)
+                StatusRow(label: "Backend Server", value: backendStatus.isOnline ? "OPERATIONAL" : "OFFLINE", color: backendStatus.isOnline ? .pnlUp : .pnlDown)
             }
         }
     }

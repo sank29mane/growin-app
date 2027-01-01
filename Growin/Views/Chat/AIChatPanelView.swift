@@ -162,9 +162,9 @@ private struct DiscoveryHomeView: View {
     
     // Dynamic exploration prompts
     let tiles: [(title: String, icon: String, iconColor: Color)] = [
-        ("Portfolio Overview", "chart.bar.xaxis", .green),
-        ("Tomorrow's Plays", "target", .red),
-        ("ISA Account", "chart.line.uptrend.xyaxis", .green),
+        ("Portfolio Overview", "chart.bar.xaxis", .pnlUp),
+        ("Tomorrow's Plays", "target", .pnlDown),
+        ("ISA Account", "chart.line.uptrend.xyaxis", .pnlUp),
         ("Invest Account", "bag.fill", .yellow),
         ("Risk Check", "exclamationmark.triangle.fill", .orange),
         ("Market Outlook", "chart.xyaxis.line", .cyan)
@@ -341,7 +341,7 @@ private struct ChatMessageRow: View {
                     if message.hasDynamicTiles {
                         // Example dynamic inline tile UI from the agent
                         HStack(spacing: 12) {
-                            InlineActionTile(title: "Execute Trace", icon: "bolt.fill", color: .brutalChartreuse, ticker: extractedTicker)
+                            InlineActionTile(title: "Execute Trace", icon: "bolt.fill", color: .brutalOffWhite, ticker: extractedTicker)
                             InlineActionTile(title: "View Ledger", icon: "doc.text.fill", color: .cyan, ticker: extractedTicker)
                         }
                         .padding(.leading, 8)
@@ -381,10 +381,10 @@ private struct InlineActionTile: View {
                     
                     if let price = livePrice {
                         let pnl = dailyPnl ?? 0
-                        let pnlSign = pnl >= 0 ? "+" : ""
-                        Text("£\(price.formatted(.number.precision(.fractionLength(2)))) (\(pnlSign)£\(pnl.formatted(.number.precision(.fractionLength(2)))))")
+                        let pnlSign = pnl >= 0 ? "+" : "−"
+                        Text("£\(price.formatted(.number.precision(.fractionLength(2)))) (\(pnlSign)£\(abs(pnl).formatted(.number.precision(.fractionLength(2)))))")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(pnl >= 0 ? Color.green : Color.red)
+                            .foregroundStyle(pnl >= 0 ? Color.pnlUp : Color.pnlDown)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }

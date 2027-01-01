@@ -20,10 +20,10 @@ struct PaperOperationsWorkflowButtonStyle: ButtonStyle {
             return Color.brutalOffWhite.opacity(0.3)
         }
         if accent {
-            return Color.brutalChartreuse
+            return Color.brutalOffWhite
         }
         if destructive {
-            return Color.growinRed
+            return Color.pnlDown
         }
         return Color.brutalOffWhite
     }

@@ -27,7 +27,7 @@ struct WatchlistView: View {
                         Spacer()
                         Text("5 TRACE ACTIVE")
                             .font(SovereignTheme.Fonts.spaceGrotesk(size: 10))
-                            .foregroundStyle(Color.brutalChartreuse)
+                            .foregroundStyle(Color.brutalOffWhite)
                     }
                     .padding(24)
                     .background(Color.black.opacity(0.1))
@@ -115,9 +115,9 @@ private struct AnalysisDetailView: View {
                 VStack(alignment: .trailing, spacing: 8) {
                     Text(String(format: "$%.2f", asset.price))
                         .font(SovereignTheme.Fonts.notoSerif(size: 32, weight: .regular))
-                    Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "", asset.change))
+                    Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "−", abs(asset.change)))
                         .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                        .foregroundStyle(asset.change >= 0 ? Color.brutalChartreuse : Color.red)
+                        .foregroundStyle(asset.change >= 0 ? Color.brutalOffWhite : Color.pnlDown)
                 }
                 
                 Button(action: onExecute) {
@@ -125,7 +125,7 @@ private struct AnalysisDetailView: View {
                         .font(SovereignTheme.Fonts.spaceGrotesk(size: 10, weight: .bold))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
-                        .background(Color.brutalChartreuse)
+                        .background(Color.brutalOffWhite)
                         .foregroundStyle(Color.black)
                         .border(Color.black, width: 0.5)
                 }
@@ -140,7 +140,7 @@ private struct AnalysisDetailView: View {
             // Expanded Chart Placeholder (Professional Terminal Aesthetic)
             VStack {
                 Spacer()
-                SovereignSparkline(data: asset.sparkline, color: Color.brutalChartreuse)
+                SovereignSparkline(data: asset.sparkline, color: Color.brutalOffWhite)
                     .frame(height: 240)
                     .padding()
                 Spacer()
@@ -187,7 +187,7 @@ private struct WatchlistRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(asset.ticker)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 14, weight: .bold))
-                    .foregroundStyle(isSelected ? Color.brutalChartreuse : Color.brutalOffWhite)
+                    .foregroundStyle(isSelected ? Color.brutalOffWhite : Color.brutalOffWhite)
                 Text(asset.market)
                     .font(SovereignTheme.Fonts.notoSerif(size: 10))
                     .foregroundStyle(Color.brutalOffWhite.opacity(0.4))
@@ -196,7 +196,7 @@ private struct WatchlistRow: View {
             
             Spacer()
             
-            SovereignSparkline(data: asset.sparkline, color: asset.change >= 0 ? Color.brutalChartreuse : Color.red)
+            SovereignSparkline(data: asset.sparkline, color: asset.change >= 0 ? Color.brutalOffWhite : Color.pnlDown)
                 .frame(width: 80, height: 20)
             
             Spacer()
@@ -205,16 +205,16 @@ private struct WatchlistRow: View {
                 Text(String(format: "$%.2f", asset.price))
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 14, weight: .bold))
                     .monospacedDigit()
-                Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "", asset.change))
+                Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "−", abs(asset.change)))
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 12))
-                    .foregroundStyle(asset.change >= 0 ? Color.brutalChartreuse : Color.red)
+                    .foregroundStyle(asset.change >= 0 ? Color.brutalOffWhite : Color.pnlDown)
             }
             .frame(width: 80, alignment: .trailing)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(asset.name), \(asset.ticker). \(asset.market). Price $\(String(format: "%.2f", asset.price)), Change \(asset.change >= 0 ? "+" : "")\(String(format: "%.2f", asset.change)) percent.")
+        .accessibilityLabel("\(asset.name), \(asset.ticker). \(asset.market). Price $\(String(format: "%.2f", asset.price)), Change \(asset.change >= 0 ? "+" : "−")\(String(format: "%.2f", abs(asset.change))) percent.")
     }
 }
 

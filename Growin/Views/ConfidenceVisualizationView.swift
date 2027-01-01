@@ -142,9 +142,9 @@ struct ConfidenceVisualizationView: View {
     
     private var statusColor: Color {
         switch riskData.status {
-        case "APPROVED": return Color.stitchNeonGreen
+        case "APPROVED": return Color.pnlUp
         case "FLAGGED": return Color.stitchNeonYellow
-        case "BLOCKED": return Color.growinRed
+        case "BLOCKED": return Color.pnlDown
         default: return .secondary
         }
     }

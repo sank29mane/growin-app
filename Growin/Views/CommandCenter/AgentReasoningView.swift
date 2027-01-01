@@ -20,11 +20,11 @@ struct AgentReasoningView: View {
                     if isStreaming {
                         HStack(spacing: 8) {
                             Circle()
-                                .fill(Color.brutalChartreuse)
+                                .fill(Color.brutalOffWhite)
                                 .frame(width: 6, height: 6)
                             Text("LIVE TRACE")
                                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 10, weight: .bold))
-                                .foregroundStyle(Color.brutalChartreuse)
+                                .foregroundStyle(Color.brutalOffWhite)
                         }
                     }
                 }
@@ -105,7 +105,7 @@ private struct EventMetadataView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(event.agent.uppercased())
                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 9, weight: .bold))
-                .foregroundStyle(Color.brutalChartreuse)
+                .foregroundStyle(Color.brutalOffWhite)
             
             Text(event.status.uppercased())
                 .font(SovereignTheme.Fonts.spaceGrotesk(size: 11))

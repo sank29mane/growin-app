@@ -53,7 +53,7 @@ struct PaperOperationsView: View {
             if let message = viewModel.prepareFailedMessage {
                 Text(message)
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                    .foregroundStyle(Color.growinRed)
+                    .foregroundStyle(Color.pnlDown)
                     .lineSpacing(8)
                     .fixedSize(horizontal: false, vertical: true)
             }

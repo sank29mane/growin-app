@@ -94,7 +94,7 @@ struct PaperOperationsEvidenceGrid: View {
                     ForEach(Array(viewModel.rejectionReasons.enumerated()), id: \.offset) { _, reason in
                         Text(reason)
                             .font(SovereignTheme.Fonts.spaceGrotesk(size: 16))
-                            .foregroundStyle(Color.growinRed)
+                            .foregroundStyle(Color.pnlDown)
                             .lineSpacing(8)
                             .fixedSize(horizontal: false, vertical: true)
                     }

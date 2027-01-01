@@ -41,10 +41,10 @@ struct ContentView: View {
         
         var color: Color {
             switch self {
-            case .alphaCommand: return .brutalChartreuse
+            case .alphaCommand: return .brutalOffWhite
             case .reasoning: return .brutalOffWhite
-            case .calibration: return .brutalChartreuse
-            case .paperOperations: return .brutalChartreuse
+            case .calibration: return .brutalOffWhite
+            case .paperOperations: return .brutalOffWhite
             case .portfolio: return .Persona.analyst
             case .charts: return .Persona.trader
             case .goalPlanner: return .Persona.risk
@@ -53,7 +53,28 @@ struct ContentView: View {
         }
     }
     
+    private var windowWorkspace: WindowWorkspace? {
+        switch selection {
+        case .paperOperations: return .india
+        case .goalPlanner: return nil
+        default: return nil
+        }
+    }
+
+    private var windowMode: ModeBand.Kind {
+        switch selection {
+        case .paperOperations: return .replay
+        case .goalPlanner: return .unknown
+        default: return .research
+        }
+    }
+
     var body: some View {
+        WorkspaceWindowChrome(
+            workspace: windowWorkspace,
+            mode: windowMode,
+            publishesIndiaHaltHeadroom: windowWorkspace == .india
+        ) {
         ZStack {
             // Global Background: Brutal Recessed
             Color.brutalRecessed.ignoresSafeArea()
@@ -138,6 +159,7 @@ struct ContentView: View {
                     .zIndex(100)
             }
         }
+        }
     }
     
     @ViewBuilder
@@ -168,7 +190,7 @@ struct ContentView: View {
     private var chatToggleButton: some View {
         Button(action: { withAnimation(.spring()) { showChat.toggle() } }) {
             Image(systemName: "sidebar.right")
-                .foregroundStyle(showChat ? Color.brutalChartreuse : Color.brutalOffWhite)
+                .foregroundStyle(showChat ? Color.brutalOffWhite : Color.brutalOffWhite)
         }
         .accessibilityLabel(showChat ? "Hide AI Assistant" : "Show AI Assistant")
         .accessibilityHint("Shows or hides the AI Assistant sidebar")
@@ -180,7 +202,7 @@ struct ContentView: View {
         Button(action: { withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { showSettings = true } }) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(backendStatus.isOnline ? Color.brutalChartreuse : Color.red)
+                    .fill(backendStatus.isOnline ? Color.brutalOffWhite : Color.pnlDown)
                     .frame(width: 8, height: 8)
                 
                 Text("SYSTEM")
@@ -214,10 +236,10 @@ struct SidebarRow: View {
             Label {
                 Text(item.rawValue.uppercased())
                     .font(SovereignTheme.Fonts.spaceGrotesk(size: 12, weight: isSelected ? .bold : .regular))
-                    .foregroundStyle(isSelected ? Color.brutalChartreuse : Color.brutalOffWhite)
+                    .foregroundStyle(isSelected ? Color.brutalOffWhite : Color.brutalOffWhite)
             } icon: {
                 Image(systemName: item.icon)
-                    .foregroundStyle(isSelected ? Color.brutalChartreuse : item.color.opacity(0.6))
+                    .foregroundStyle(isSelected ? Color.brutalOffWhite : item.color.opacity(0.6))
                     .font(.system(size: 12))
             }
         }

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A high-density archival ledger row for agent logic traces.
-/// Enforces Monaco font and archival styling.
+/// Enforces monospaced archival styling.
 public struct LogicTraceRow: View {
     public enum LogLevel: String {
         case debug = "DEBUG"
@@ -14,9 +14,9 @@ public struct LogicTraceRow: View {
             switch self {
             case .debug: return .gray
             case .info: return .white.opacity(0.8)
-            case .exec: return .brutalChartreuse
+            case .exec: return .brutalOffWhite
             case .warn: return .yellow
-            case .error: return .red
+            case .error: return .pnlDown
             }
         }
     }

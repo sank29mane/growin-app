@@ -33,7 +33,7 @@ struct SovereignSlideToConfirm: View {
             
             // Handle
             Rectangle()
-                .fill(Color.brutalChartreuse)
+                .fill(Color.brutalOffWhite)
                 .frame(width: handleSize, height: handleSize)
                 .overlay(
                     Image(systemName: "chevron.right.2")

@@ -286,7 +286,8 @@ struct PracticeApprovalTests {
     // MARK: Copy and client
 
     @Test func theBannerNamesPracticeTheDemoAndVirtualFunds() {
-        #expect(PracticeApprovalCopy.banner == "PRACTICE · Trading 212 demo · virtual funds")
+        #expect(PracticeApprovalCopy.banner == "Trading 212 demo · virtual funds")
+        #expect(!PracticeApprovalCopy.banner.hasPrefix("PRACTICE"))
         #expect(PracticeApprovalPolicy.broker == "t212_practice")
         #expect(PracticeApprovalPolicy.orderType == "LIMIT")
         #expect(PracticeApprovalPolicy.timeValidity == "DAY")
