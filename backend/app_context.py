@@ -221,6 +221,7 @@ class AppState:
         dispatcher_factories: Optional[DispatcherFactoryMap] = None,
         allow_test_price_sources: bool = False,
         india_clock: Optional[Callable[[], datetime]] = None,
+        india_instruments: Optional[IndiaInstrumentMap] = None,
     ) -> bool:
         """Acquire local execution authority and install the venue's dispatcher.
 
@@ -238,6 +239,12 @@ class AppState:
         India (Phase 63-04, P-15) also needs a valid ``private/india/execution.json``
         (collar and slippage cap), and installs the Mac's India limits on admission.
         ``india_clock`` is a test seam for that guard's IST-aware clock.
+        ``india_instruments`` injects a real NSE-to-Breeze map when the caller has one. The
+        app-hosted path has no instrument registry: ``IndiaInstrument`` carries only the NSE
+        symbol, and ``OrderRelayMinter`` still sends that symbol as the stock code. Without an
+        injected map this path keeps ``IndiaInstrumentMap.symbol_is_stock_code()``. A CANBK-style
+        name whose Breeze code differs already fails closed at the quote read. Wiring a registry
+        into production start-up is Phase 65 / operator work, not this residual.
         """
         self.close_execution()
         ledger = None
@@ -298,10 +305,20 @@ class AppState:
             if ws is Workspace.INDIA:
                 clock_args = {} if india_clock is None else {"clock": india_clock}
                 # The app-hosted relay path reads the quote by ``symbol`` and ``OrderRelayMinter`` sends the
-                # symbol as the stock code, so for it (and only it) the symbol is the code. The shadow
-                # runtime passes its own instrument list instead.
+                # symbol as the stock code, so for it (and only it) the symbol is the code unless the caller
+                # injected a real map. There is no registry on this path: market-data ``IndiaInstrument``
+                # has no Breeze code or ISIN, so a default real map cannot be built here. The shadow
+                # runtime passes its own instrument list instead. Phase 65 owns production registry wiring.
+                instruments = (
+                    india_instruments
+                    if india_instruments is not None
+                    else IndiaInstrumentMap.symbol_is_stock_code()
+                )
+                if india_instruments is not None and not isinstance(india_instruments, IndiaInstrumentMap):
+                    raise VenueError("VENUE_UNAVAILABLE", venue or "india")
+                ledger.bind_india_instruments(instruments)
                 india_guard = IndiaAdmissionGuard.from_config(
-                    config, ledger, instruments=IndiaInstrumentMap.symbol_is_stock_code(), **clock_args
+                    config, ledger, instruments=instruments, **clock_args
                 )
                 if is_shadow_binding(binding):
                     # The relay ledger holds the same two caps the India limits file names, in

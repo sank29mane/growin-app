@@ -19,6 +19,7 @@ import pytest
 
 import india_limits_support as ils
 from app_context import AppState
+from execution.india_guard import IndiaInstrumentMap
 from execution.service import _json_safe
 from regime_testkit import bound_admit, gated
 from execution import AdmissionDecision, ExecutionLedger, ExecutionService
@@ -199,6 +200,42 @@ def test_start_execution_installs_the_guard_only_for_india(tmp_path, private_con
     finally:
         india.close_execution()
         uk.close_execution()
+
+
+def test_start_execution_keeps_the_symbol_is_code_map_when_no_registry_is_injected(tmp_path):
+    """The app-hosted path has no instrument registry. Default start must keep the existing symbol-is-code map."""
+
+    private = ils.india_private_dir(tmp_path)
+    app = AppState()
+    try:
+        assert app.start_execution(tmp_path / "india.sqlite3", workspace="india", private_dir=private, india_clock=lambda: ils.NOW)
+        guard = app.execution_service.india_guard
+        assert guard is not None
+        binding = guard._instruments.resolve("NSE:CASH:CANBK")
+        assert binding is not None and binding.stock_code == "CANBK" and binding.isin is None
+        assert app._execution_ledger._india_instruments is guard._instruments
+    finally:
+        app.close_execution()
+
+
+def test_start_execution_uses_an_injected_real_map_for_a_canbk_style_name(tmp_path):
+    private = ils.india_private_dir(tmp_path)
+    mapped = IndiaInstrumentMap.from_instruments(
+        [type("I", (), {"symbol": "CANBK", "stock_code": "CANBAN", "isin": "INE476A01022"})()]
+    )
+    app = AppState()
+    try:
+        assert app.start_execution(
+            tmp_path / "india.sqlite3", workspace="india", private_dir=private,
+            india_clock=lambda: ils.NOW, india_instruments=mapped,
+        )
+        guard = app.execution_service.india_guard
+        assert guard is not None
+        binding = guard._instruments.resolve("NSE:CASH:CANBK")
+        assert binding is not None and binding.stock_code == "CANBAN" and binding.isin == "INE476A01022"
+        assert app._execution_ledger._india_instruments is mapped
+    finally:
+        app.close_execution()
 
 
 # ---------------------------------------------------------------- caps and reservations

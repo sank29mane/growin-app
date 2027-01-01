@@ -41,6 +41,7 @@ from execution import (
     OrderNotPlacedError,
 )
 from execution.approval import RelayChallengeRefused
+from execution.india_guard import IndiaInstrumentMap
 from execution.relay_dispatcher import OrderRelayMinter, RELAY_FORWARD_DISABLED, RelayDispatcher
 from execution.venue import (
     LIVE_DISABLED,
@@ -464,6 +465,74 @@ async def test_the_claim_refuses_an_intent_that_disagrees_with_the_order_even_if
     edit = _intent_edit(field, value)
     pid = await prepared(world)
     claim = await _claim_forged(world, pid, edit, expected=lambda recorded: recorded.__setitem__(field, value))
+    await _assert_claim_refused(world, pid, claim, NOT_ADMITTED)
+
+
+def _canbk_map(code: str = "CANBAN"):
+    from types import SimpleNamespace
+
+    return IndiaInstrumentMap.from_instruments(
+        [SimpleNamespace(symbol=ros.SYMBOL, stock_code=code, isin="INE000A01012")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_claim_accepts_the_mapped_breeze_stock_code_when_it_differs_from_the_symbol(world):
+    """CANBK-style: the order ticker is the NSE symbol, the VM intent carries the mapped Breeze code.
+
+    Claim only: the VM master has no CANBAN row for this fixture symbol, so dispatch is not the proof.
+    """
+
+    pid = await prepared(world)
+    world.ledger.bind_india_instruments(_canbk_map())
+    challenge = world.challenge(pid)
+    genuine = json.loads(challenge.signed_payload)
+    forged_payload = json.loads(challenge.signed_payload)
+    forged_payload["challenge_id"] = NEW_ID
+    forged_payload["intent"]["stock_code"] = "CANBAN"
+    forged = _canonical(forged_payload)
+    recorded = json.loads(_canonical(genuine["intent"]))
+    recorded["stock_code"] = "CANBAN"
+    order = world.ledger.get_order(pid)
+    key = world.ledger.get_approval_key(workspace="india")
+    stored = world.ledger.store_approval_challenge(
+        challenge_id=NEW_ID,
+        proposal_id=pid,
+        key_id=key.key_id,
+        intent_hash=order.intent_hash,
+        signed_payload=forged,
+        issued_at_epoch=genuine["issued_at"],
+        expires_at_epoch=genuine["expires_at"],
+        expected_intent=recorded,
+    )
+    result = world.ledger.claim_with_approval(
+        proposal_id=pid,
+        challenge_id=stored.challenge_id,
+        key_id=key.key_id,
+        signature_der=world.signature(forged),
+        verified_payload_hash=hashlib.sha256(forged).hexdigest(),
+        now_epoch=genuine["issued_at"],
+    )
+    assert result.claimed and world.ledger.get_order(pid).state != "PENDING"
+    assert world.http.count("POST", "/v1/orders/authorize") == 0
+
+
+@pytest.mark.asyncio
+async def test_the_claim_refuses_a_stock_code_that_is_not_the_mapped_breeze_code(world):
+    pid = await prepared(world)
+    world.ledger.bind_india_instruments(_canbk_map())
+    edit = _intent_edit("stock_code", "OTHERCODE")
+    claim = await _claim_forged(world, pid, edit, expected=lambda recorded: recorded.__setitem__("stock_code", "OTHERCODE"))
+    await _assert_claim_refused(world, pid, claim, NOT_ADMITTED)
+
+
+@pytest.mark.asyncio
+async def test_the_claim_refuses_the_nse_symbol_when_the_map_names_a_different_breeze_code(world):
+    """The map is the authority: the symbol is not a stand-in once a distinct Breeze code is bound."""
+
+    pid = await prepared(world)
+    world.ledger.bind_india_instruments(_canbk_map())
+    claim = await _claim_forged(world, pid, lambda p: None)
     await _assert_claim_refused(world, pid, claim, NOT_ADMITTED)
 
 

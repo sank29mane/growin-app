@@ -899,8 +899,31 @@ def _relay_intent_is_expected(
         return False
 
 
+def _relay_stock_code_matches(embedded_code: Any, intent: Mapping[str, Any], instruments: Any) -> bool:
+    """True when the VM intent's Breeze ``stock_code`` is the code of the admitted order.
+
+    With no instrument map the app-hosted path still keys both sides by the NSE symbol, so the
+    code must equal that symbol. With a map the code must be the mapped Breeze code for the
+    order's ticker (CANBK -> CANBAN). An unmapped ticker, a missing code, or any other string
+    is a mismatch: the check never widens to an arbitrary code.
+    """
+
+    if not isinstance(embedded_code, str) or not embedded_code:
+        return False
+    ticker = str(intent.get("ticker", ""))
+    symbol = ticker.rsplit(":", 1)[-1]
+    if instruments is None:
+        return embedded_code == symbol
+    resolve = getattr(instruments, "resolve", None)
+    if not callable(resolve):
+        return False
+    binding = resolve(ticker)
+    mapped = getattr(binding, "stock_code", None) if binding is not None else None
+    return isinstance(mapped, str) and bool(mapped) and embedded_code == mapped
+
+
 def _relay_intent_matches(
-    embedded: Any, intent: Mapping[str, Any], proposal_id: str, admission: Any
+    embedded: Any, intent: Mapping[str, Any], proposal_id: str, admission: Any, instruments: Any = None
 ) -> bool:
     """True when the VM-minted intent is the order the Mac admitted, field by field.
 
@@ -915,7 +938,6 @@ def _relay_intent_matches(
         limit = Decimal(str(embedded.get("limit_price")))
         stored_limit = Decimal(str(intent.get("limit_price")))
         quantity = embedded.get("quantity")
-        symbol = str(intent.get("ticker", "")).rsplit(":", 1)[-1]
         return (
             embedded.get("proposal_id") == proposal_id
             and embedded.get("workspace") == "india"
@@ -926,7 +948,7 @@ def _relay_intent_matches(
             and embedded.get("order_type") == "limit"
             and embedded.get("validity") == "day"
             and str(embedded.get("side", "")).upper() == str(intent.get("side")).upper()
-            and embedded.get("stock_code") == symbol
+            and _relay_stock_code_matches(embedded.get("stock_code"), intent, instruments)
             and isinstance(quantity, int)
             and not isinstance(quantity, bool)
             and Decimal(quantity) == Decimal(str(admission["final_quantity"]))
@@ -1701,6 +1723,7 @@ class ExecutionLedger:
         require_approval: bool = False,
         venue: Optional[VenueBinding] = None,
         simulation: Optional[SimulationInit] = None,
+        india_instruments: Any = None,
     ) -> None:
         if not 1 <= busy_timeout_ms <= 60_000:
             raise ValueError("busy_timeout_ms must be between 1 and 60000")
@@ -1725,6 +1748,8 @@ class ExecutionLedger:
         # reopened by passing the binding it was created with.
         self.venue_binding: Optional[VenueBinding] = venue
         self.require_approval = require_approval
+        self._india_instruments = None
+        self.bind_india_instruments(india_instruments)
         if path is not None:
             self.path = Path(path)
         elif venue is not None:
@@ -1794,6 +1819,17 @@ class ExecutionLedger:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+    def bind_india_instruments(self, instruments: Any) -> None:
+        """Pin the Breeze-code map the Touch ID claim checks ``stock_code`` against.
+
+        ``None`` keeps the symbol-equals-code rule of the app-hosted path. A map must expose
+        ``resolve(ticker)``; anything else is refused rather than ignored.
+        """
+
+        if instruments is not None and not callable(getattr(instruments, "resolve", None)):
+            raise ValueError("india instruments must resolve a ticker to a Breeze stock code")
+        self._india_instruments = instruments
 
     def require_workspace(self, workspace: object) -> Workspace:
         """Return the coerced workspace when it equals the pin, else raise."""
@@ -4136,7 +4172,7 @@ class ExecutionLedger:
                 ):
                     raise ApprovalConflict("relay order intent is not the intent the Mac expected")
                 if not _relay_intent_matches(
-                    signed_payload.get("intent"), intent, proposal_id, admission
+                    signed_payload.get("intent"), intent, proposal_id, admission, self._india_instruments
                 ):
                     raise ApprovalConflict("relay order intent does not match the admitted order")
             elif (

@@ -567,10 +567,14 @@ class _Identity:
     """The instrument of an intent: from its ``signal`` record (an entry) or from its id (an exit or swing sell).
 
     ``series`` is ``None`` for a sell: no signal names it, so the pinned quote must.
+    ``stock_code`` is the Breeze code the VM intent and quote are keyed by. Evidence written today stores the NSE
+    ``symbol`` only (the schema has no ``stock_code`` field), so a missing code falls back to that symbol and existing
+    D-23 fixtures whose symbol equals the code keep the same verdicts. A present but empty or conflicting code refuses.
     """
 
     isin: str
     series: str | None
+    stock_code: str
 
 
 def _signal_index(records: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
@@ -640,9 +644,34 @@ def _signal_of(intent: Mapping[str, Any], signals: Mapping[str, Mapping[str, Any
     return signal
 
 
+def _stock_code_of(*sources: Mapping[str, Any] | None, fallback_symbol: str) -> str:
+    """The Breeze ``stock_code`` named by the evidence, or the NSE symbol when no record carries one.
+
+    A present code must be a non-empty string. Two sources that both name a code must agree. The fallback is the
+    recorded symbol, never a guessed mapping: this module has no instrument registry.
+    """
+
+    found: list[str] = []
+    for source in sources:
+        if source is None or "stock_code" not in source:
+            continue
+        code = source.get("stock_code")
+        if not isinstance(code, str) or not code:
+            raise ReplayRefused(EVIDENCE_INVALID)
+        found.append(code)
+    if found:
+        if len(set(found)) != 1:
+            raise ReplayRefused(SIGNAL_MISMATCH)
+        return found[0]
+    if not isinstance(fallback_symbol, str) or not fallback_symbol:
+        raise ReplayRefused(INSTRUMENT_UNRESOLVED)
+    return fallback_symbol
+
+
 def _entry_identity(intent: Mapping[str, Any], signals: Mapping[str, Mapping[str, Any]]) -> _Identity:
     signal = _signal_of(intent, signals)
-    return _Identity(signal["isin"], signal["series"])
+    symbol = str(_need(intent, "symbol"))
+    return _Identity(signal["isin"], signal["series"], _stock_code_of(intent, signal, fallback_symbol=symbol))
 
 
 def checked_limits(
@@ -705,6 +734,7 @@ class _Fold:
         self.pending: dict[str, Mapping[str, Any]] = {}
         self.positions: dict[str, list[Decimal]] = {}  # isin -> [quantity, cost]
         self.symbols: dict[str, str] = {}  # isin -> the symbol its booked buys were made under
+        self.stock_codes: dict[str, str] = {}  # isin -> the Breeze code those buys were replayed under
         self.halt = False
         self.ended = False
         self.stops: set[str] = set()
@@ -741,7 +771,13 @@ class _Fold:
         held = self.positions.get(isin, [Decimal(0), Decimal(0)])[0]
         if held <= 0 or self.symbols.get(isin) != _need(intent, "symbol"):
             raise ReplayRefused(INSTRUMENT_UNRESOLVED)
-        return _Identity(isin, None)
+        held_code = self.stock_codes.get(isin)
+        sell_code = _stock_code_of(intent, fallback_symbol=str(_need(intent, "symbol")))
+        if held_code is None:
+            raise ReplayRefused(INSTRUMENT_UNRESOLVED)
+        if "stock_code" in intent and sell_code != held_code:
+            raise ReplayRefused(INSTRUMENT_UNRESOLVED)
+        return _Identity(isin, None, held_code)
 
     def _latch(self, name: str, scope: str, reason: str) -> None:
         if name == "stop" and scope.startswith("isin:"):
@@ -777,6 +813,7 @@ class _Fold:
         if side == "buy":
             held, cost = held + delta, cost + delta * price + charges
             self.symbols[isin] = str(_need(intent, "symbol"))
+            self.stock_codes[isin] = self.identity(intent).stock_code
         elif side == "sell":
             if delta > held:
                 raise ReplayRefused(EVIDENCE_INVALID)
@@ -949,6 +986,8 @@ def _ist_of(record: Mapping[str, Any], vm: _Vm) -> datetime:
 
 
 def _vm_intent(vm: _Vm, record: Mapping[str, Any], limits_sha256: str, identity: _Identity) -> Any:
+    if not identity.stock_code:
+        raise ReplayRefused(INSTRUMENT_UNRESOLVED)
     side = str(_need(record, "side"))
     price = _dec(_need(record, "limit_price"), code=EVIDENCE_INVALID)
     values = {
@@ -962,7 +1001,7 @@ def _vm_intent(vm: _Vm, record: Mapping[str, Any], limits_sha256: str, identity:
         "order_type": "limit",
         "validity": "day",
         "side": side,
-        "stock_code": str(_need(record, "symbol")),
+        "stock_code": identity.stock_code,
         "isin": identity.isin,
         "quantity": _whole(_dec(_need(record, "quantity"), code=EVIDENCE_INVALID)),
         "limit_price": format(price, "f"),
@@ -979,7 +1018,7 @@ def _vm_quote(vm: _Vm, record: Mapping[str, Any], pin: IntentPin, identity: _Ide
     if identity.series is not None and pin.quote.series != identity.series:
         raise ReplayRefused(SIGNAL_MISMATCH)  # a sell has no signal, so its pinned series stands
     return vm.quote_cls(
-        stock_code=str(_need(record, "symbol")),
+        stock_code=identity.stock_code,
         isin=identity.isin,
         series=pin.quote.series,
         ltp=pin.quote.ltp,
@@ -1139,6 +1178,37 @@ def _held_defect(records: Sequence[Mapping[str, Any]], session_id: str, finding_
         and r.get("code") == code and _seq(r) > finding_seq  # a link only counts from a record written after its finding
         for r in records
     )
+
+
+def completion_owed(records: Sequence[Mapping[str, Any]], session_ids: Sequence[str]) -> bool:
+    """True when a stored FAIL of ``session_ids`` still owes a defect or a pause.
+
+    Read-only: the CLI uses this to decide whether a config refusal may open the store. Nothing owed means a
+    missing or invalid private config can refuse without taking the writer lock or archiving a torn tail.
+    """
+
+    return any(_session_owes(records, session_id) for session_id in session_ids)
+
+
+def _session_owes(records: Sequence[Mapping[str, Any]], session_id: str) -> bool:
+    for record in sorted(_stored_replays(records, session_id), key=_seq):
+        if record.get("verdict") != FAIL:
+            continue
+        finding = _seq(record)
+        held_pauses = {
+            r.get("reason") for r in records
+            if r.get("kind") == "pause" and r.get("event") == DIVERGENCE and r.get("finding_seq") == finding and _seq(r) > finding
+        }
+        owed = _owed(
+            session_id, [str(c) for c in record.get("divergence_reasons", [])], str(record.get("divergent_intent_id", "-")),
+            [str(c) for c in record.get("defects", [])],
+        )
+        for kind, first, second in owed:
+            if kind == "defect" and not _held_defect(records, session_id, finding, first):
+                return True
+            if kind == "pause" and second not in held_pauses:
+                return True
+    return False
 
 
 def complete_stored(records: Sequence[Mapping[str, Any]], session_ids: Sequence[str], sink: ReplaySink) -> None:

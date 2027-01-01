@@ -2286,3 +2286,92 @@ def test_the_module_reads_no_wall_clock_and_names_the_d06_label_verbatim():
     assert ".now(" not in text and ".utcnow(" not in text and "time.time" not in text
     assert "Mac simulation plus separately tested VM guards" in text and "full pipeline" not in text.lower()
     assert "—" not in text
+
+
+def test_identity_uses_the_breeze_stock_code_when_the_evidence_names_one():
+    signal = {"signal_id": "sig-1", "symbol": "CANBK", "isin": ISIN_A, "series": "EQ", "stock_code": "CANBAN"}
+    intent = {"intent_id": "intent-0001", "signal_id": "sig-1", "symbol": "CANBK", "stock_code": "CANBAN"}
+    identity = vm_replay._entry_identity(intent, {"sig-1": signal})
+    assert identity.stock_code == "CANBAN" and identity.isin == ISIN_A
+
+
+def test_identity_falls_back_to_the_symbol_when_evidence_has_no_stock_code():
+    """Writer-shaped records store the NSE symbol only. D-23 fixtures whose symbol equals the code stay exact."""
+
+    signal = {"signal_id": "sig-1", "symbol": "AAA", "isin": ISIN_A, "series": "EQ"}
+    intent = {"intent_id": "intent-0001", "signal_id": "sig-1", "symbol": "AAA"}
+    assert vm_replay._entry_identity(intent, {"sig-1": signal}).stock_code == "AAA"
+
+
+def test_identity_refuses_an_empty_or_conflicting_stock_code():
+    signal = {"signal_id": "sig-1", "symbol": "CANBK", "isin": ISIN_A, "series": "EQ", "stock_code": "CANBAN"}
+    intent = {"intent_id": "intent-0001", "signal_id": "sig-1", "symbol": "CANBK", "stock_code": ""}
+    with pytest.raises(ReplayRefused) as empty:
+        vm_replay._entry_identity(intent, {"sig-1": signal})
+    assert empty.value.code == vm_replay.EVIDENCE_INVALID
+    intent["stock_code"] = "OTHER"
+    with pytest.raises(ReplayRefused) as conflict:
+        vm_replay._entry_identity(intent, {"sig-1": signal})
+    assert conflict.value.code == vm_replay.SIGNAL_MISMATCH
+
+
+def test_completion_owed_is_false_when_nothing_is_outstanding_and_true_for_an_unfinished_fail():
+    assert vm_replay.completion_owed([], (S1,)) is False
+    fail = {
+        "kind": "vm_replay", "session_id": S1, "seq": 4, "verdict": "FAIL",
+        "divergence_reasons": ["mac_admitted_vm_refused"], "divergent_intent_id": "intent-0001",
+    }
+    assert vm_replay.completion_owed([fail], (S1,)) is True
+    held = [
+        fail,
+        {"kind": "replay_defect", "session_id": S1, "seq": 5, "finding_seq": 4, "code": vm_replay.DIVERGENCE},
+        {"kind": "pause", "event": vm_replay.DIVERGENCE, "seq": 6, "finding_seq": 4,
+         "reason": f"{S1}:intent-0001:mac_admitted_vm_refused"},
+    ]
+    assert vm_replay.completion_owed(held, (S1,)) is False
+
+
+def test_vm_intent_and_quote_emit_identity_stock_code_instead_of_symbol():
+    from types import SimpleNamespace
+
+    vm = SimpleNamespace(
+        intent_cls=lambda **kw: kw,
+        quote_cls=lambda **kw: kw,
+    )
+    record = {"intent_id": "intent-0001", "side": "buy", "symbol": "CANBK", "quantity": "1", "limit_price": "100"}
+    identity = vm_replay._Identity(ISIN_A, "EQ", "CANBAN")
+    pin = vm_replay.IntentPin(
+        quote=vm_replay.QuotePin(
+            ltp=Decimal("100"), lower_circuit=Decimal("90"), upper_circuit=Decimal("110"),
+            previous_close=Decimal("99"), series="EQ", session_date=date(2026, 10, 27),
+        ),
+        tick_reference=Decimal("100"),
+    )
+    assert vm_replay._vm_intent(vm, record, "1" * 64, identity)["stock_code"] == "CANBAN"
+    assert vm_replay._vm_quote(vm, record, pin, identity)["stock_code"] == "CANBAN"
+    with pytest.raises(ReplayRefused) as empty:
+        vm_replay._vm_intent(vm, record, "1" * 64, vm_replay._Identity(ISIN_A, "EQ", ""))
+    assert empty.value.code == vm_replay.INSTRUMENT_UNRESOLVED
+
+
+def test_fold_sell_identity_preserves_bought_stock_code_and_refuses_mismatch():
+    signal = {"signal_id": "sig-1", "symbol": "CANBK", "isin": ISIN_A, "series": "EQ", "stock_code": "CANBAN"}
+    buy = {
+        "kind": "intent", "intent_id": "intent-0001", "signal_id": "sig-1",
+        "leg": LEG_ENTRY, "side": "buy", "symbol": "CANBK", "quantity": "2", "stock_code": "CANBAN",
+    }
+    fold = vm_replay._Fold({"sig-1": signal})
+    fold.apply(buy)
+    fold.apply({"kind": "booking_intent", "booking_id": "b-1", "intent_id": "intent-0001",
+                "cumulative_quantity": "2", "price": "100", "charges": "0"})
+    fold.apply({"kind": "booking_done", "booking_id": "b-1"})
+    sell_id = exit_intent_id(exit_obligation_id("halve", ISIN_A, date(2026, 10, 27)), 1)
+    base_sell = {"leg": LEG_EXIT, "signal_id": sell_id, "side": "sell", "symbol": "CANBK", "quantity": "1"}
+    assert fold.identity(base_sell).stock_code == "CANBAN"
+    assert fold.identity({**base_sell, "stock_code": "CANBAN"}).stock_code == "CANBAN"
+    with pytest.raises(ReplayRefused) as wrong:
+        fold.identity({**base_sell, "stock_code": "OTHER"})
+    assert wrong.value.code == vm_replay.INSTRUMENT_UNRESOLVED
+    with pytest.raises(ReplayRefused) as empty:
+        fold.identity({**base_sell, "stock_code": ""})
+    assert empty.value.code == vm_replay.EVIDENCE_INVALID
