@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Set, Tuple
 
 import pytest
+from repo_scan_support import iter_repo_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND = REPO_ROOT / "backend"
@@ -440,13 +441,7 @@ def scan_prompt_usage(source: str, prompt_names: Set[str]) -> List[Tuple[str, in
 
 def backend_files() -> List[Path]:
     """Every backend Python file (R4 scope)."""
-    files = []
-    for path in sorted(BACKEND.rglob("*.py")):
-        parts = path.relative_to(BACKEND).parts
-        if ".venv" in parts or "__pycache__" in parts:
-            continue
-        files.append(path)
-    return files
+    return list(iter_repo_files(BACKEND, skip_dirs={".venv", "__pycache__"}))
 
 
 def surface_files() -> List[Path]:

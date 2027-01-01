@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from repo_scan_support import iter_repo_files
 
 from costs.core import CostModelError, InputError, Side, TickSizeUnavailable, sha256_hex
 from costs.fills import (
@@ -435,11 +436,10 @@ def private_name_uses(source: str) -> list[str]:
 
 
 def backend_python_files():
-    for path in BACKEND_ROOT.rglob("*.py"):
-        parts = set(path.relative_to(BACKEND_ROOT).parts)
-        if parts & {".venv", "venv", "__pycache__", "node_modules", "site-packages"}:
-            continue
-        yield path
+    yield from iter_repo_files(
+        BACKEND_ROOT,
+        skip_dirs={".venv", "venv", "__pycache__", "node_modules", "site-packages"},
+    )
 
 
 def test_only_ticks_py_imports_the_low_level_resolver_and_loader():
