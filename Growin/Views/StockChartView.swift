@@ -115,7 +115,7 @@ struct StockChartView: View {
                                 
                                 let changeVal = Double(truncating: change as NSNumber)
                                 let percentVal = Double(truncating: percent as NSNumber)
-                                Text("\(change >= 0 ? "+" : "−")\(String(format: "%.2f", changeVal)) (\(String(format: "%.2f", percentVal))%)")
+                                Text("\(change >= 0 ? "+" : "−")\(String(format: "%.2f", abs(changeVal))) (\(percentVal >= 0 ? "+" : "−")\(String(format: "%.2f", abs(percentVal)))%)")
                             }
                             .premiumTypography(.title)
                             .foregroundStyle(change >= 0 ? Color.pnlUp : Color.pnlDown)

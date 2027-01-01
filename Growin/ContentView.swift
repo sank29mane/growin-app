@@ -53,19 +53,27 @@ struct ContentView: View {
         }
     }
     
+    private var windowWorkspace: WindowWorkspace? {
+        switch selection {
+        case .paperOperations: return .india
+        case .goalPlanner: return nil
+        default: return nil
+        }
+    }
+
     private var windowMode: ModeBand.Kind {
         switch selection {
         case .paperOperations: return .replay
-        case .goalPlanner: return .liveMicro
+        case .goalPlanner: return .unknown
         default: return .research
         }
     }
 
     var body: some View {
         WorkspaceWindowChrome(
-            workspace: .india,
+            workspace: windowWorkspace,
             mode: windowMode,
-            publishesIndiaHaltHeadroom: true
+            publishesIndiaHaltHeadroom: windowWorkspace == .india
         ) {
         ZStack {
             // Global Background: Brutal Recessed

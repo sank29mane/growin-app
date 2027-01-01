@@ -228,6 +228,46 @@ struct Tier3HaltSheet: View {
 }
 
 /// Stamps the front window and mounts one ModeBand. Tier 3 adds the 8 px edge.
+@MainActor
+private final class WeakWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct WindowAccessor: NSViewRepresentable {
+    var onWindowChange: @MainActor (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> WindowCaptureView {
+        let view = WindowCaptureView()
+        view.onWindowChange = onWindowChange
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowCaptureView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        nsView.reportWindowIfChanged()
+    }
+}
+
+@MainActor
+private final class WindowCaptureView: NSView {
+    var onWindowChange: (@MainActor (NSWindow?) -> Void)?
+    private weak var lastReportedWindow: NSWindow?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        reportWindowIfChanged()
+    }
+
+    func reportWindowIfChanged() {
+        guard window !== lastReportedWindow else { return }
+        lastReportedWindow = window
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.onWindowChange?(self.window)
+        }
+    }
+}
+
 struct WorkspaceWindowChrome<Content: View>: View {
     let workspace: WindowWorkspace?
     let mode: ModeBand.Kind
@@ -235,6 +275,7 @@ struct WorkspaceWindowChrome<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     @State private var chrome = FrontWindowChrome.shared
+    @State private var windowBox = WeakWindowBox()
 
     private var showsTier3: Bool {
         chrome.isTier3Halt && publishesIndiaHaltHeadroom && workspace == .india
@@ -250,20 +291,66 @@ struct WorkspaceWindowChrome<Content: View>: View {
         }
         .padding(showsTier3 ? 8 : 0)
         .background(showsTier3 ? Color.breach : Color.brutalRecessed)
+        .background(
+            WindowAccessor { window in
+                let previous = windowBox.window
+                windowBox.window = window
+                if window == nil {
+                    if NSApp?.keyWindow == nil || NSApp?.keyWindow === previous {
+                        chrome.publishUnbound()
+                    }
+                } else {
+                    publishIfKey()
+                }
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        )
         .onAppear(perform: publishIfKey)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+        .onChange(of: mode) { _, _ in
             publishIfKey()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            DispatchQueue.main.async {
-                if NSApp.keyWindow == nil {
+        .onChange(of: workspace) { _, _ in
+            publishIfKey()
+        }
+        .onChange(of: publishesIndiaHaltHeadroom) { _, _ in
+            publishIfKey()
+        }
+        .onChange(of: chrome.haltHeadroomPercent) { _, _ in
+            publishIfKey()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard let window = notification.object as? NSWindow,
+                  let boundWindow = windowBox.window,
+                  window === boundWindow else {
+                return
+            }
+            publishIfKey()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+            guard let window = notification.object as? NSWindow,
+                  let boundWindow = windowBox.window,
+                  window === boundWindow else {
+                return
+            }
+            Task { @MainActor in
+                if NSApp?.keyWindow == nil {
                     chrome.publishUnbound()
                 }
+            }
+        }
+        .onDisappear {
+            let departing = windowBox.window
+            windowBox.window = nil
+            if NSApp?.keyWindow == nil || NSApp?.keyWindow === departing {
+                chrome.publishUnbound()
             }
         }
     }
 
     private func publishIfKey() {
+        guard let boundWindow = windowBox.window, boundWindow.isKeyWindow else { return }
         chrome.publish(
             workspace: workspace,
             mode: mode,

@@ -382,7 +382,7 @@ private struct InlineActionTile: View {
                     if let price = livePrice {
                         let pnl = dailyPnl ?? 0
                         let pnlSign = pnl >= 0 ? "+" : "−"
-                        Text("£\(price.formatted(.number.precision(.fractionLength(2)))) (\(pnlSign)£\(pnl.formatted(.number.precision(.fractionLength(2)))))")
+                        Text("£\(price.formatted(.number.precision(.fractionLength(2)))) (\(pnlSign)£\(abs(pnl).formatted(.number.precision(.fractionLength(2)))))")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundStyle(pnl >= 0 ? Color.pnlUp : Color.pnlDown)
                             .transition(.opacity.combined(with: .move(edge: .top)))

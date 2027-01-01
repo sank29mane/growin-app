@@ -274,10 +274,10 @@ struct PositionDeepCard: View {
                         .foregroundStyle(.white)
                     
                     let pnl = position.ppl ?? Decimal(0)
-                    Text("\(pnl >= 0 ? "+" : "−")£\(pnl.formatted(.number.precision(.fractionLength(2))))")
+                    Text("\(pnl >= 0 ? "+" : "−")£\(abs(pnl).formatted(.number.precision(.fractionLength(2))))")
                         .premiumTypography(.caption)
                         .fontWeight(.bold)
-                        .foregroundStyle(pnl >= 0 ? Color.pnlUp : .pnlDown)
+                        .foregroundStyle(pnl >= 0 ? Color.pnlUp : Color.pnlDown)
                 }
             }
         }

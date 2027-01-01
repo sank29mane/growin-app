@@ -22,6 +22,23 @@ STOCK_COLOR = re.compile(
 )
 SATURATED_ALIAS = re.compile(r"\b(?:growinRed|growinGreen|stitchNeonGreen)\b")
 CHARTREUSE = re.compile(r'brutalChartreuse|Color\(hex:\s*"DFFF00"\)')
+CHARTREUSE_TOKEN_DECL = re.compile(
+    r"^\s*(?:public\s+|internal\s+|private\s+)?static\s+let\s+brutalChartreuse\s*="
+)
+NON_HALT_BLOCK_START = re.compile(
+    r"^\s*(?:Button\(|Text\(|Image\(|Rectangle\(|Circle\(|RoundedRectangle\(|"
+    r"Capsule\(|VStack\b|HStack\b|ZStack\b|struct\s+|func\s+|var\s+|let\s+)"
+)
+SIGNED_PREFIX = re.compile(r'(?:\?\s*"\+"\s*:\s*"−"|pnlSign)')
+UNWRAPPED_DOT_FORMAT = re.compile(
+    r'^\s*\)?[£$₹]?\s*\\\(\s*(?!abs\s*\()([A-Za-z_][A-Za-z0-9_.]*)\.formatted\('
+)
+UNWRAPPED_C_FORMAT = re.compile(
+    r'^\s*\)?[£$₹]?\s*\\\(\s*String\(\s*format:\s*"[^"]*%[^"]*"\s*,\s*(?!abs\s*\()([A-Za-z_][A-Za-z0-9_.]*)\s*\)'
+)
+UNWRAPPED_C_FORMAT_SIGN = re.compile(
+    r'String\(\s*format:[^)]*\?\s*"\+"\s*:\s*"−"\s*,\s*(?!abs\s*\()([A-Za-z_][A-Za-z0-9_.]*)\s*[,)]'
+)
 CUSTOM_FACE = re.compile(r'\.custom\(\s*"(?:NotoSerif|SpaceGrotesk|Georgia|Monaco)')
 MASKED_ID = re.compile(r"[•*]{2,}\d{0,4}")
 HARDWARE = re.compile(r"\b(?:HSM|TPM|Secure Enclave|Neural Engine|Apple Neural|ANE)\b")
@@ -72,31 +89,79 @@ def scan_stock_colors(app_root: Path) -> list[str]:
     return hits
 
 
+def _is_attached_to_halt_button(lines: list[str], line_idx: int) -> bool:
+    """Return True only when line_idx is on the Engage Mac halt Button control."""
+    if 'Button("Engage Mac halt")' in lines[line_idx]:
+        return True
+    for j in range(line_idx - 1, max(-1, line_idx - 13), -1):
+        prev = lines[j]
+        if not prev.strip():
+            return False
+        if 'Button("Engage Mac halt")' in prev:
+            return True
+        if NON_HALT_BLOCK_START.search(prev):
+            return False
+    return False
+
+
 def scan_chartreuse(app_root: Path) -> list[str]:
     hits: list[str] = []
-    halt_controls = 0
+    halt_occurrences: list[str] = []
     for path in _swift_files(app_root):
         if _is_security(path, app_root):
             continue
-        text = _read(path)
+        lines = _read(path).splitlines()
         rel = _rel(path, app_root)
         if path.name == "SovereignTheme.swift":
-            for i, line in enumerate(text.splitlines(), 1):
-                if CHARTREUSE.search(line) and "brutalChartreuse" not in line and 'DFFF00' not in line:
+            for i, line in enumerate(lines, 1):
+                if CHARTREUSE.search(line) and not CHARTREUSE_TOKEN_DECL.search(line):
                     hits.append(f"{rel}:{i}:chartreuse outside token declaration")
             continue
-        if "Engage Mac halt" in text and CHARTREUSE.search(text):
-            halt_controls += 1
-            # Chartreuse may appear only on the halt control in this file.
-            for i, line in enumerate(text.splitlines(), 1):
-                if CHARTREUSE.search(line) and "Engage Mac halt" not in text:
-                    hits.append(f"{rel}:{i}:{line.strip()}")
+        for i, line in enumerate(lines):
+            matches = list(CHARTREUSE.finditer(line))
+            if not matches:
+                continue
+            for _ in matches:
+                entry = f"{rel}:{i + 1}:{line.strip()}"
+                if _is_attached_to_halt_button(lines, i):
+                    halt_occurrences.append(entry)
+                else:
+                    hits.append(f"{entry} (not attached to Engage Mac halt control)")
+    total_outside = len(halt_occurrences) + len(
+        [h for h in hits if not h.startswith("SovereignTheme.swift:") and "SovereignTheme.swift:" not in h]
+    )
+    if len(halt_occurrences) != 1:
+        hits.append(
+            f"expected exactly one Engage Mac halt chartreuse control, found {len(halt_occurrences)}"
+        )
+    if total_outside > 1:
+        hits.append(
+            f"chartreuse allowed at most once outside SovereignTheme.swift, found {total_outside}"
+        )
+    return hits
+
+
+def scan_signed_format(app_root: Path) -> list[str]:
+    """Prepended +/- sign must wrap the formatted value in abs(...) to avoid −-x."""
+    hits: list[str] = []
+    for path in _swift_files(app_root):
+        if _is_security(path, app_root):
             continue
+        rel = _rel(path, app_root)
+        text = _read(path)
+        if path.name == "ModeBand.swift" and "func signedINR(" in text:
+            match = re.search(r"func signedINR\(.*?\n\s*\}", text, re.S)
+            if not match or "abs(" not in match.group(0):
+                hits.append(f"{rel}: signedINR must wrap magnitude in abs(...)")
         for i, line in enumerate(text.splitlines(), 1):
-            if CHARTREUSE.search(line):
-                hits.append(f"{rel}:{i}:{line.strip()}")
-    if halt_controls != 1:
-        hits.append(f"expected exactly one Engage Mac halt chartreuse control, found {halt_controls}")
+            if UNWRAPPED_C_FORMAT_SIGN.search(line):
+                hits.append(f"{rel}:{i}:unwrapped signed String(format:): {line.strip()}")
+                continue
+            for prefix_match in SIGNED_PREFIX.finditer(line):
+                tail = line[prefix_match.end():]
+                if UNWRAPPED_DOT_FORMAT.search(tail) or UNWRAPPED_C_FORMAT.search(tail):
+                    hits.append(f"{rel}:{i}:prepended sign without abs(): {line.strip()}")
+                    break
     return hits
 
 
@@ -264,6 +329,7 @@ def scan_all(app_root: Path) -> dict[str, list[str]]:
         "custom_faces": scan_custom_faces(app_root),
         "tabular": scan_tabular_digits(app_root),
         "sign": scan_explicit_sign(app_root),
+        "signed_format": scan_signed_format(app_root),
         "locale": scan_locale(app_root),
         "hardware": scan_hardware_and_masks(app_root),
         "mode_words": scan_mode_words(app_root),
@@ -362,6 +428,80 @@ def test_chartreuse_regex_catches_plant(tmp_path: Path):
     )
     hits = scan_chartreuse(app)
     assert any("Accent.swift" in h for h in hits)
+    assert any("at most once" in h for h in hits)
+
+
+def test_chartreuse_catches_second_button_same_file_as_halt(tmp_path: Path):
+    app = _plant_tree(tmp_path)
+    (app / "Core" / "ModeBand.swift").write_text(
+        'Button("Engage Mac halt") {\n'
+        "    onEngage()\n"
+        "}\n"
+        ".background(Color.brutalChartreuse)\n"
+        "\n"
+        'Button("Keep watching") {}\n'
+        ".background(Color.brutalChartreuse)\n"
+        ".background(Color.breach)\n",
+        encoding="utf-8",
+    )
+    hits = scan_chartreuse(app)
+    assert any("not attached to Engage Mac halt control" in h for h in hits), hits
+    assert any("at most once" in h for h in hits), hits
+
+
+def test_chartreuse_catches_wrong_button_same_file_as_halt(tmp_path: Path):
+    app = _plant_tree(tmp_path)
+    (app / "Core" / "ModeBand.swift").write_text(
+        'Button("Engage Mac halt") {}\n'
+        "\n"
+        'Button("Keep watching") {}\n'
+        ".background(Color.brutalChartreuse)\n"
+        ".background(Color.breach)\n",
+        encoding="utf-8",
+    )
+    hits = scan_chartreuse(app)
+    assert any("not attached to Engage Mac halt control" in h for h in hits), hits
+    assert any("expected exactly one Engage Mac halt" in h for h in hits), hits
+
+
+def test_chartreuse_catches_misuse_in_sovereign_theme(tmp_path: Path):
+    app = _plant_tree(tmp_path)
+    (app / "Core" / "SovereignTheme.swift").write_text(
+        'public static let brutalChartreuse = Color(hex: "DFFF00")\n'
+        "func acidAccent() -> some View { self.foregroundStyle(Color.brutalChartreuse) }\n",
+        encoding="utf-8",
+    )
+    hits = scan_chartreuse(app)
+    assert any("SovereignTheme.swift:2" in h for h in hits), hits
+
+
+def test_signed_format_catches_double_minus_plants(tmp_path: Path):
+    app = _plant_tree(tmp_path)
+    (app / "Views" / "BadSign.swift").write_text(
+        'Text("\\(pnl >= 0 ? "+" : "−")£\\(pnl.formatted(.number.precision(.fractionLength(2))))")\n'
+        'Text("\\(change >= 0 ? "+" : "−")\\(String(format: "%.2f", changeVal))")\n'
+        'Text("(\\(pnlSign)£\\(pnl.formatted(.number.precision(.fractionLength(2)))))")\n'
+        'Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "−", asset.change))\n',
+        encoding="utf-8",
+    )
+    hits = scan_signed_format(app)
+    assert len(hits) == 4, hits
+
+
+def test_signed_format_allows_abs_wrapped_values(tmp_path: Path):
+    app = _plant_tree(tmp_path)
+    (app / "Views" / "GoodSign.swift").write_text(
+        'Text("\\(pnl >= 0 ? "+" : "−")£\\(abs(pnl).formatted(.number.precision(.fractionLength(2))))")\n'
+        'Text("\\(change >= 0 ? "+" : "−")\\(String(format: "%.2f", abs(changeVal)))")\n'
+        'Text("(\\(pnlSign)£\\(abs(pnl).formatted(.number.precision(.fractionLength(2)))))")\n'
+        'Text(String(format: "%@%.2f%%", asset.change >= 0 ? "+" : "−", abs(asset.change)))\n',
+        encoding="utf-8",
+    )
+    assert scan_signed_format(app) == []
+    assert scan_signed_format(APP) == []
+    mode_band = (APP / "Core" / "ModeBand.swift").read_text(encoding="utf-8")
+    assert "func signedINR(" in mode_band
+    assert "abs(value)" in mode_band
 
 
 def test_custom_face_regex_catches_plant(tmp_path: Path):
