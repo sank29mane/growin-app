@@ -328,6 +328,179 @@ async def test_a_position_smaller_than_the_ledger_holds_is_flagged_and_audited(
         stack.close()
 
 
+# --- security audit regression tests (Phase 66) --------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_id",
+    [None, 7000002, "7000001", True, 0, -1],
+    ids=["missing", "wrong-order-id", "string-id", "bool-id", "zero-id", "negative-id"],
+)
+async def test_pending_by_id_rejects_missing_or_mismatched_order_id_and_keeps_reservation(
+    bad_id, tmp_path, private_config_dir, monkeypatch
+):
+    stack = await start_practice_stack(tmp_path, private_config_dir, monkeypatch)
+    try:
+        await place(stack, "id-1", quantity="2")
+        bad_payload = dict(stack.broker.pending[7000001], status="CANCELLED")
+        if bad_id is None:
+            bad_payload.pop("id", None)
+        else:
+            bad_payload["id"] = bad_id
+
+        def override(request):
+            if request.url.path.endswith("/equity/orders/7000001"):
+                return httpx.Response(200, json=bad_payload)
+            return None
+
+        stack.broker.get_override = override
+        with pytest.raises(ReconcileRefused) as refused:
+            await stack.adapter.reconciler.reconcile("id-1")
+        assert refused.value.code == "ORDER_ID_MISMATCH"
+        assert stack.ledger.get_order("id-1").state == "ACKNOWLEDGED"
+        reservation = stack.ledger.get_reservation("id-1")
+        assert reservation.state == "ACTIVE" and reservation.outstanding > 0
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutate,expected_code",
+    [
+        (lambda o: o.update(ticker="LLOYl_EQ"), "ORDER_IDENTITY_MISMATCH"),
+        (lambda o: o.update(side="SELL", quantity=-2), "ORDER_IDENTITY_MISMATCH"),
+        (lambda o: o.update(quantity=5), "ORDER_IDENTITY_MISMATCH"),
+        (lambda o: o.update(status=123), "STATUS_INVALID"),
+        (lambda o: o.update(status=None), "STATUS_INVALID"),
+        (lambda o: o.update(status=True), "STATUS_INVALID"),
+        (lambda o: o.update(filledQuantity=True), "FILLED_QUANTITY_INVALID"),
+        (lambda o: o.update(filledQuantity="1.0"), "FILLED_QUANTITY_INVALID"),
+        (lambda o: o.update(filledQuantity=-1.0), "FILLED_QUANTITY_INVALID"),
+        (lambda o: o.update(filledQuantity=float("nan")), "FILLED_QUANTITY_INVALID"),
+    ],
+    ids=[
+        "wrong-ticker",
+        "wrong-side",
+        "wrong-quantity",
+        "status-int",
+        "status-none",
+        "status-bool",
+        "filled-bool",
+        "filled-str",
+        "filled-neg",
+        "filled-nan",
+    ],
+)
+async def test_malformed_or_mismatched_order_payload_fails_closed_and_keeps_reservation(
+    mutate, expected_code, tmp_path, private_config_dir, monkeypatch
+):
+    stack = await start_practice_stack(tmp_path, private_config_dir, monkeypatch)
+    try:
+        await place(stack, "mal-1", quantity="2")
+        mutate(stack.broker.pending[7000001])
+        result = await stack.adapter.reconciler.reconcile("mal-1")
+        assert result.code == expected_code
+        assert stack.ledger.get_order("mal-1").state == "ACKNOWLEDGED"
+        reservation = stack.ledger.get_reservation("mal-1")
+        assert reservation.state == "ACTIVE" and reservation.outstanding > 0
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_fill",
+    [
+        {"id": 1, "price": True, "quantity": 2.0},
+        {"id": 1, "price": "49.0", "quantity": 2.0},
+        {"id": 1, "price": 49.0, "quantity": "2.0"},
+        {"id": 1, "price": 49.0, "quantity": -2.0},
+        {"id": 1, "price": float("nan"), "quantity": 2.0},
+        {"id": 1, "price": 49.0, "quantity": 2.0, "walletImpact": {"netValue": True}},
+        {"id": 1, "price": 49.0, "quantity": 2.0, "walletImpact": {"netValue": "0.98"}},
+        {"id": 1, "price": 49.0, "quantity": 2.0, "walletImpact": {"netValue": float("inf")}},
+        {"id": 1, "price": 49.0, "quantity": 2.0, "walletImpact": "bad"},
+    ],
+    ids=[
+        "price-bool",
+        "price-str",
+        "qty-str",
+        "qty-neg",
+        "price-nan",
+        "net-bool",
+        "net-str",
+        "net-inf",
+        "wallet-str",
+    ],
+)
+async def test_malformed_fill_numeric_fields_fail_closed_with_fill_invalid(
+    bad_fill, tmp_path, private_config_dir, monkeypatch
+):
+    stack = await start_practice_stack(tmp_path, private_config_dir, monkeypatch)
+    try:
+        await place(stack, "fill-bad-1", quantity="2")
+        stack.broker.fill(7000001, price=49.0)
+        stack.broker.fills[7000001][0] = bad_fill
+        result = await stack.adapter.reconciler.reconcile("fill-bad-1")
+        assert result.code == "FILL_INVALID"
+        assert stack.ledger.get_order("fill-bad-1").state == "ACKNOWLEDGED"
+        assert stack.ledger.get_reservation("fill-bad-1").state == "ACTIVE"
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_position_larger_than_the_ledger_holds_is_flagged_and_audited(
+    tmp_path, private_config_dir, monkeypatch
+):
+    stack = await start_practice_stack(tmp_path, private_config_dir, monkeypatch)
+    try:
+        await place(stack, "pos-over-1", quantity="2")
+        stack.broker.fill(7000001, price=49.0)
+        stack.broker.positions["VODl_EQ"] = Decimal("3")  # broker exceeds ledger
+        result = await stack.adapter.reconciler.reconcile("pos-over-1")
+        assert result.state == "FILLED"
+        assert result.position_check == "POSITION_MISMATCH"
+        assert any(
+            e.event_type == "RECONCILIATION_ANOMALY" and e.payload == {"code": "POSITION_MISMATCH"}
+            for e in stack.ledger.list_events("pos-over-1")
+        )
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override,expected_check",
+    [
+        (lambda: httpx.Response(500, text="boom"), "ACCOUNT_CHECK_FAILED"),
+        (lambda: httpx.Response(200, json={"id": 99999999, "currency": "GBP"}), "ACCOUNT_MISMATCH"),
+        (lambda: httpx.Response(200, json={"id": int(PRACTICE_ACCOUNT), "currency": "USD"}), "ACCOUNT_MISMATCH"),
+        (lambda: httpx.Response(200, json={"id": True, "currency": "GBP"}), "ACCOUNT_CHECK_FAILED"),
+    ],
+    ids=["http-500", "wrong-account-id", "wrong-currency", "bad-id-type"],
+)
+async def test_account_summary_cross_check_fails_closed_during_reconcile(
+    override, expected_check, tmp_path, private_config_dir, monkeypatch
+):
+    stack = await start_practice_stack(tmp_path, private_config_dir, monkeypatch)
+    try:
+        await place(stack, "acct-1", quantity="2")
+        stack.broker.fill(7000001, price=49.0)
+        stack.broker.summary_override = override
+        result = await stack.adapter.reconciler.reconcile("acct-1")
+        assert result.position_check == expected_check
+        assert result.position_check != "OK"
+        assert any(
+            e.event_type == "RECONCILIATION_ANOMALY" and e.payload == {"code": expected_check}
+            for e in stack.ledger.list_events("acct-1")
+        )
+    finally:
+        stack.close()
+
+
 # --- pagination, governor, host --------------------------------------------------------------------
 
 

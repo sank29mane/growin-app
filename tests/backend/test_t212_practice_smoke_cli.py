@@ -592,6 +592,9 @@ def test_last_four_redaction_helper():
         {"code": "SOMETHING_NEW"},
         {"position_check": "POSITION_MISMATCH"},
         {"position_check": "POSITION_CHECK_FAILED"},
+        {"position_check": "ACCOUNT_CHECK_FAILED"},
+        {"position_check": "ACCOUNT_MISMATCH"},
+        {"position_check": "SKIPPED"},
     ],
 )
 def test_an_anomaly_code_or_failed_position_check_after_a_far_buy_stops_before_the_next_step(tmp_path, extra):

@@ -21,8 +21,10 @@ only from the injected clock.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
@@ -47,6 +49,12 @@ PRACTICE_SECRET_NAME = "TRADING212_PRACTICE_API_SECRET"
 
 _TICKER_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _ACK_RAW_KEYS = ("id", "status", "ticker", "type", "quantity", "limitPrice", "createdAt")
+_ACK_STATUSES = frozenset({
+    "LOCAL", "UNCONFIRMED", "CONFIRMED", "NEW", "CANCELLING",
+    "CANCELLED", "PARTIALLY_FILLED", "FILLED", "REJECTED",
+    "REPLACING", "REPLACED",
+})
+_ACK_ORDER_TYPES = frozenset({"LIMIT", "MARKET", "STOP", "STOP_LIMIT"})
 _FAILED_STATUSES = frozenset({400, 401, 403})
 
 
@@ -127,15 +135,58 @@ def _int_id(value: Any) -> Optional[int]:
     return value
 
 
-def _safe_raw(body: Mapping[str, Any]) -> dict[str, Any]:
-    """A short allow-list of scalar order fields. Never a header, key or free text."""
+def _safe_iso_timestamp(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.isoformat()
+
+
+def _safe_raw(body: Mapping[str, Any], *, expected_ticker: Optional[str] = None) -> dict[str, Any]:
+    """Allow-list and type-validate order fields. Never keep free-form text or secrets."""
 
     raw: dict[str, Any] = {}
-    for name in _ACK_RAW_KEYS:
+    order_id = _int_id(body.get("id"))
+    if order_id is not None:
+        raw["id"] = order_id
+    status = body.get("status")
+    if isinstance(status, str) and status in _ACK_STATUSES:
+        raw["status"] = status
+    ticker = body.get("ticker")
+    if isinstance(ticker, str) and _TICKER_RE.fullmatch(ticker) is not None:
+        if expected_ticker is None or ticker == expected_ticker:
+            raw["ticker"] = ticker
+    order_type = body.get("type")
+    if isinstance(order_type, str) and order_type in _ACK_ORDER_TYPES:
+        raw["type"] = order_type
+    for name in ("quantity", "limitPrice"):
         value = body.get(name)
-        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             raw[name] = value
+    created_at = _safe_iso_timestamp(body.get("createdAt"))
+    if created_at is not None:
+        raw["createdAt"] = created_at
     return raw
+
+
+def validate_account_summary(body: Any, binding: VenueBinding) -> Optional[str]:
+    """Return None when account/summary matches ``binding``, else a stable PIN_* code."""
+
+    if not isinstance(body, Mapping):
+        return "PIN_RESPONSE_INVALID"
+    account_id = body.get("id")
+    if isinstance(account_id, bool) or not isinstance(account_id, (int, str)):
+        return "PIN_RESPONSE_INVALID"
+    if str(account_id) != binding.account_id:
+        return "PIN_ACCOUNT_MISMATCH"
+    if body.get("currency") != binding.currency:
+        return "PIN_CURRENCY_MISMATCH"
+    return None
 
 
 class T212PracticeDispatcher:
@@ -196,15 +247,9 @@ class T212PracticeDispatcher:
             body = response.json()
         except ValueError:
             raise PracticePinError("PIN_RESPONSE_INVALID") from None
-        if not isinstance(body, Mapping):
-            raise PracticePinError("PIN_RESPONSE_INVALID")
-        account_id = body.get("id")
-        if isinstance(account_id, bool) or not isinstance(account_id, (int, str)):
-            raise PracticePinError("PIN_RESPONSE_INVALID")
-        if str(account_id) != self.binding.account_id:
-            raise PracticePinError("PIN_ACCOUNT_MISMATCH")
-        if body.get("currency") != self.binding.currency:
-            raise PracticePinError("PIN_CURRENCY_MISMATCH")
+        err = validate_account_summary(body, self.binding)
+        if err is not None:
+            raise PracticePinError(err)
         self._pinned = True
 
     # --- admission reads -----------------------------------------------------
@@ -292,7 +337,7 @@ class T212PracticeDispatcher:
                 broker=VENUE_T212_PRACTICE,
                 broker_order_id=str(order_id),
                 status="ACKNOWLEDGED",
-                raw=_safe_raw(payload),
+                raw=_safe_raw(payload, expected_ticker=str(body.get("ticker", "")) or None),
             )
         if status in _FAILED_STATUSES:
             raise _failed(f"HTTP_{status}")
@@ -373,4 +418,5 @@ __all__ = [
     "T212PracticeDispatcher",
     "build_limit_body",
     "practice_factory",
+    "validate_account_summary",
 ]

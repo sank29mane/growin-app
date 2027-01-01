@@ -339,12 +339,17 @@ class Smoke:
         code = str(body.get("code"))
         # A reconcile response always carries position_check. A missing value means the answer is
         # not the shape we expect, which is an anomaly and not a silent SKIPPED.
+        state = str(body.get("state"))
         raw_position_check = body.get("position_check")
         position_check = "MISSING" if raw_position_check is None else str(raw_position_check)
         problems = []
         if code not in HEALTHY_RECONCILE_CODES:
             problems.append(f"{body.get('state')}/{code}")
-        if position_check not in HEALTHY_POSITION_CHECKS:
+        check_required = code in {"APPLIED", "UNCHANGED"} or state in {"FILLED", "PARTIALLY_FILLED"}
+        if check_required:
+            if position_check != "OK":
+                problems.append(f"position check {position_check}")
+        elif position_check not in HEALTHY_POSITION_CHECKS:
             problems.append(f"position check {position_check}")
         if not problems:
             return
